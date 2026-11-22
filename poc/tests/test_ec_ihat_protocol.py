@@ -18,6 +18,8 @@ from ec_ihat.protocol import (
 )
 
 from ec_ihat.common import random
+from ec_ihat.sigma import ScalarRng
+from ec_ihat.vectors import Source
 
 def _issue(ctx_iss=b"epoch-1", ctx_red=b"moderator-1"):
     skA, pkA = protocol.G.DeriveKeyPair(bytes(range(48)), b"anchor")
@@ -140,7 +142,7 @@ def test_prove_issuer_runs_without_raising(monkeypatch):
         b"epoch-1",
         b"moderator-1",
         b"challenge-digest",
-        bytes(protocol.Nseed),
+        ScalarRng(protocol.G.Order(), random),
     )
 
 
@@ -231,7 +233,7 @@ def test_message_rejects_bad_nullifier_length():
         protocol.Message(b"short", b"moderator-1")
 
 
-def test_prove_issuer_rejects_bad_index_and_randomness_length():
+def test_prove_issuer_rejects_bad_index():
     _, pkA, endorsement = _issue()
     anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
     delta = protocol.Scalar(3)
@@ -248,9 +250,7 @@ def test_prove_issuer_rejects_bad_index_and_randomness_length():
     )
 
     with pytest.raises(ValueError, match="index"):
-        ProveIssuer(*args[:1], 2, *args[2:], bytes(protocol.Nseed))
-    with pytest.raises(ValueError, match="randomness"):
-        ProveIssuer(*args, bytes(protocol.Nseed - 1))
+        ProveIssuer(*args[:1], 2, *args[2:], ScalarRng(protocol.G.Order(), random))
 
 
 def test_redeem_rejects_bad_index():
@@ -330,7 +330,8 @@ def test_redemption_matches_previous_key_generation(monkeypatch, size):
         with monkeypatch.context() as previous:
             previous.setattr(protocol, "GenerateStep", previous_generate_step)
             assert redemption == protocol.Redeem(*args)
-        assert calls == [2 * protocol.Nseed] * 2
+        assert calls == ([protocol.Nseed] + [protocol.G.Ns] *
+                         (2 * protocol.Depth(size) + 1)) * 2
         assert protocol.VerifyRedemption(
             anchor_set, redemption, b"epoch-1", b"moderator-1", b"digest"
         ) == endorsement.nf
@@ -448,10 +449,9 @@ def test_verify_issuer_rejects_identity_branch_commitment():
         )
 
 
-def test_partly_repeated_randomness_gives_a_fresh_first_move():
-    # Two proofs of one statement whose randomness differs only in its last
-    # byte share no value of the first move, so neither delta nor a trapdoor
-    # can be solved for from the two responses.
+def test_independent_rng_streams_give_fresh_first_moves():
+    # Independent deterministic streams exercise fresh first moves for the
+    # same statement without relying on operating-system randomness.
     _, pkA, endorsement = _issue()
     anchor_set = [protocol.G.ScalarMultGen(protocol.Scalar(i)) for i in (2, 3)]
     anchor_set.append(pkA)
@@ -460,30 +460,34 @@ def test_partly_repeated_randomness_gives_a_fresh_first_move():
     rand = bytes(range(protocol.Nseed))
     changed = rand[:-1] + bytes([rand[-1] ^ 1])
     args = (anchor_set, 2, delta, X_hat, endorsement, b"i", b"r", b"d")
-    (c1, z1, keys1, openings1) = ProveIssuer(*args, rand)
-    (c2, z2, keys2, openings2) = ProveIssuer(*args, changed)
+    (c1, z1, keys1, openings1) = ProveIssuer(
+        *args, ScalarRng(protocol.G.Order(), Source(rand))
+    )
+    (c2, z2, keys2, openings2) = ProveIssuer(
+        *args, ScalarRng(protocol.G.Order(), Source(changed))
+    )
     assert c1 != c2
-    assert z1 - z2 != (c2 - c1) * delta
+    assert z1 - z2 != (c1 - c2) * delta
     assert all(k1 != k2 for k1, k2 in zip(keys1, keys2, strict=True))
     assert all(
         o1 != o2 for o1, o2 in zip(openings1, openings2, strict=True)
     )
 
 
-def test_a_repeated_key_at_another_position_gives_a_fresh_first_move():
-    # With one key at two positions, redeeming at either with the same
-    # randomness must not reuse r under a different challenge.
+def test_repeated_key_positions_consume_fresh_rng_values():
+    # With one key at two positions, each proof consumes fresh values from
+    # the same RNG rather than replaying its initial state.
     _, pkA, endorsement = _issue()
     anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2)), pkA]
     delta = protocol.Scalar(77)
     X_hat = pkA + delta * protocol.B
-    rand = bytes(range(protocol.Nseed))
+    rng = ScalarRng(protocol.G.Order(), Source(b"repeated-key positions"))
     (c0, z0, _, _), (c2, z2, _, _) = [
         ProveIssuer(
             anchor_set, index, delta, X_hat, endorsement, b"i", b"r", b"d",
-            rand,
+            rng,
         )
         for index in (0, 2)
     ]
     assert c0 != c2
-    assert z0 - z2 != (c2 - c0) * delta
+    assert z0 - z2 != (c0 - c2) * delta

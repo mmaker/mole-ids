@@ -1,7 +1,7 @@
 """Generate the draft's test vectors: python -m ec_ihat.vectors.
 
 Every algorithm is a deterministic function of the bytes it draws from
-`random`. The generator serves those bytes from SHAKE128 of a fixed label,
+`random`. The generator serves bytes from the Sigma seeded test PRNG,
 records what each algorithm consumed as its `rand` entry, and renders the
 blocks of the draft's Test Vectors section. The test suite regenerates
 them and compares against the draft, so the vectors are reproducible from
@@ -10,7 +10,11 @@ this module alone.
 
 from hashlib import shake_128
 
+from sigma_protocols_poc import sigma_protocols
+from sigma_protocols_poc.test_vectors import TestDRNG, testdrng_tag
+
 from . import common, protocol as ec_ihat, wire
+from .sigma import BranchRelation, Group
 
 DERIVE_INFO = b"EC-IHAT test vectors"
 CTX_ISS = b"EC-IHAT test vectors issuance context"
@@ -40,6 +44,22 @@ class Source:
         return consumed
 
 
+class SigmaSource(Source):
+    """Serves `random` from a fixed stream and logs what was consumed."""
+
+    def __init__(self, label: bytes) -> None:
+        suite, name = "sigma-proofs_Shake128_P256", label.decode("ascii")
+        self.rng = TestDRNG(Group(ec_ihat.G), suite, name)
+        self.tag = testdrng_tag(suite, name)
+        self.consumed = b""
+
+    def __call__(self, count: int | None = None) -> bytes:
+        assert count is not None
+        chunk = self.rng.ds.squeeze(count)
+        self.consumed += chunk
+        return chunk
+
+
 def entry(key: str, value: bytes | int) -> str:
     if isinstance(value, int):
         return f"{key} = {value}\n"
@@ -56,7 +76,7 @@ def block(entries: str) -> str:
 
 def render() -> str:
     saved_random = common.secrets.token_bytes
-    source = Source(b"EC-IHATv1-P256-SHA256 test vectors")
+    source = SigmaSource(b"EC-IHATv1-P256-SHA256 test vectors")
     setattr(common.secrets, "token_bytes", source)
     try:
         return _render(source)
@@ -64,10 +84,11 @@ def render() -> str:
         setattr(common.secrets, "token_bytes", saved_random)
 
 
-def _render(source: Source) -> str:
+def _render(source: SigmaSource) -> str:
     G = ec_ihat.G
     out = "## Ciphersuite {#ec-ihat-tv-suite}\n\n" + block(
         entry("suite.identifier", b"P256-SHA256")
+        + entry("suite.prng_tag", source.tag)
     )
 
     scalars = G.DeriveScalars(source(ec_ihat.Nseed), DERIVE_INFO, 3)
@@ -156,6 +177,33 @@ def _render(source: Source) -> str:
         entries += entry(key + ".delta", G.SerializeScalar(delta))
         encoded = wire.EncodeRedemption(redemption)
         entries += entry(key + ".message", encoded)
+        statement = ec_ihat.ProofStatement(
+            anchor_set, redemption.X_hat, redemption.shown,
+            CTX_ISS, CTX_RED, CHALLENGE_DIGEST,
+        )
+        responses = [int(redemption.response)]
+        commitments = []
+        for Y in ec_ihat.Statements(anchor_set, redemption.X_hat):
+            commitment = sigma_protocols.simulate_commitment(
+                BranchRelation(G, Y), responses,
+                int(redemption.proof_challenge),
+            )
+            commitments.append(b"".join(
+                G.SerializeElement(P) for P in commitment
+            ))
+        root = ec_ihat.VecCommit(
+            commitments, redemption.commitment_keys, redemption.openings
+        )
+        entries += entry(key + ".proof.statement", statement)
+        entries += entry(key + ".proof.first_move", b"".join(
+            G.SerializeElement(Q) for Q in redemption.commitment_keys
+        ) + root)
+        entries += entry(key + ".proof.challenge", G.SerializeScalar(
+            redemption.proof_challenge
+        ))
+        entries += entry(key + ".proof.response", G.SerializeScalar(
+            redemption.response
+        ))
         redemption = wire.DecodeRedemption(encoded, n)
         nf = ec_ihat.VerifyRedemption(
             anchor_set, redemption, CTX_ISS, CTX_RED, CHALLENGE_DIGEST

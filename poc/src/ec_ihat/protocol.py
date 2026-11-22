@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from typing import NamedTuple, Sequence
 
+from sigma_protocols_poc import fiat_shamir, sigma_protocols
+
 from .ciphersuite import P256Element as Element
 from .ciphersuite import P256Group, P256Scalar as Scalar
 from .common import CreateProtocolContext, I2OSP, U16Prefixed, random
 from . import common
+from .sigma import BranchRelation, ScalarRng
 
 Nn = 32
 Nseed = common.Nseed
-Seed = common.Seed
 ctx_proto = CreateProtocolContext(b"P256-SHA256")
 G = P256Group(ctx_proto)
 B = G.Generator()
@@ -216,14 +218,6 @@ def Verify(
     return c == ComputeChallenge(ctx_iss, commitment, m)
 
 
-def BranchCommitment(
-    proof_challenge: Scalar,
-    response: Scalar,
-    Y: Element,
-) -> Element:
-    return proof_challenge * Y + G.ScalarMultGen(response)
-
-
 def Statements(
     anchor_set: Sequence[Element],
     X_hat: Element,
@@ -334,21 +328,17 @@ def ComputeProofChallenge(
     for j in range(len(commitment_keys)):
         ck_enc += G.SerializeElement(commitment_keys[j])
 
-    proof_transcript = (
-        ProofStatement(
-            anchor_set,
-            X_hat,
-            endorsement,
-            ctx_iss,
-            ctx_red,
-            challenge_digest,
-        )
-        + ck_enc
-        + root
-        + b"IssuerProof"
+    statement = ProofStatement(
+        anchor_set, X_hat, endorsement,
+        ctx_iss, ctx_red, challenge_digest,
     )
-
-    return G.HashToScalar(proof_transcript)
+    tag = ctx_proto + b"-IssuerProof-Stacked-Shake128"
+    sponge = fiat_shamir.DuplexSponge(fiat_shamir.derive_session_id(tag))
+    sponge.absorb(statement)
+    sponge.absorb(ck_enc + root)
+    return G.scalar(fiat_shamir.decode_uint(
+        sponge.squeeze(G.Ns + 16), G.Order()
+    ))
 
 
 def GenerateVecBind(
@@ -444,7 +434,7 @@ def ProveIssuer(
     ctx_iss: bytes,
     ctx_red: bytes,
     challenge_digest: bytes,
-    rand: bytes,
+    rng: ScalarRng,
 ) -> tuple[Scalar, Scalar, Sequence[Element], Sequence[Scalar]]:
     if not 1 <= len(anchor_set) < 2**16:
         raise ValueError("Anchor Set must contain 1 to 65535 keys")
@@ -452,28 +442,11 @@ def ProveIssuer(
     q = Depth(len(anchor_set))
     if not 0 <= index < len(anchor_set):
         raise ValueError("index is outside the Anchor Set")
-    if len(rand) != Nseed:
-        raise ValueError("invalid issuer proof randomness length")
-
-    instance = ProofStatement(
-        anchor_set,
-        X_hat,
-        endorsement,
-        ctx_iss,
-        ctx_red,
-        challenge_digest,
+    commitment, branch_state = sigma_protocols.prover_commitment(
+        BranchRelation(G, Y[index]), [int(delta)], rng
     )
-    derived = G.DeriveNonces(
-        G.SerializeScalar(delta) + I2OSP(index, 2),
-        b"ProveIssuer",
-        instance,
-        rand,
-        2 * q + 1,
-    )
-    r = derived[0]
-    trapdoors = derived[1 : q + 1]
-    first_openings = derived[q + 1 :]
-    T = r * B
+    trapdoors = [G.scalar(rng.random_scalar()) for _ in range(q)]
+    first_openings = [G.scalar(rng.random_scalar()) for _ in range(q)]
 
     commitment_keys = GenerateVecBind(index, trapdoors)
     # First move: commit along the binding path; other leaves empty.
@@ -481,7 +454,7 @@ def ProveIssuer(
         commitment_keys,
         len(Y),
         index,
-        G.SerializeElement(T),
+        b"".join(G.SerializeElement(P) for P in commitment),
         first_openings,
     )
 
@@ -496,17 +469,22 @@ def ProveIssuer(
         root,
     )
 
-    response = r - proof_challenge * delta
+    responses = sigma_protocols.prover_response(
+        branch_state, int(proof_challenge)
+    )
 
     V = []
     for i in range(len(Y)):
-        commitment = BranchCommitment(proof_challenge, response, Y[i])
-        V.append(G.SerializeElement(commitment))
+        commitment = sigma_protocols.simulate_commitment(
+            BranchRelation(G, Y[i]), responses, int(proof_challenge)
+        )
+        V.append(b"".join(G.SerializeElement(P) for P in commitment))
     openings = VecEquivocateFromZero(
         commitment_keys, trapdoors, first_openings, V, index
     )
 
-    return (proof_challenge, response, commitment_keys, openings)
+    (response,) = responses
+    return (proof_challenge, G.scalar(response), commitment_keys, openings)
 
 
 def VerifyIssuer(
@@ -532,12 +510,15 @@ def VerifyIssuer(
     if len(openings) != q:
         return False
 
+    responses = [int(response)]
     V = []
     for i in range(n):
-        commitment = BranchCommitment(proof_challenge, response, Y[i])
-        if commitment.isIdentity():
+        commitment = sigma_protocols.simulate_commitment(
+            BranchRelation(G, Y[i]), responses, int(proof_challenge)
+        )
+        if any(P.isIdentity() for P in commitment):
             return False
-        V.append(G.SerializeElement(commitment))
+        V.append(b"".join(G.SerializeElement(P) for P in commitment))
 
     root = VecCommit(V, commitment_keys, openings)
 
@@ -569,8 +550,8 @@ def Redeem(
     if not 0 <= index < n:
         raise ValueError("index is outside the Anchor Set")
 
-    rand = random(2 * Nseed)
-    (delta,) = G.DeriveScalars(Seed(rand, 0), b"delta", 1)
+    rand = random(Nseed)
+    (delta,) = G.DeriveScalars(rand, b"delta", 1)
 
     X_hat = anchor_set[index] + delta * B
     s_hat = s + (c * y) * delta
@@ -585,7 +566,7 @@ def Redeem(
         ctx_iss,
         ctx_red,
         challenge_digest,
-        Seed(rand, 1),
+        ScalarRng(G.Order(), random),
     )
 
     return Redemption(

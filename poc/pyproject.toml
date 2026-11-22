@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "pycryptodomex>=3.23,<4",
+  "sigma-protocols-poc==0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -27,8 +28,8 @@ testpaths = ["tests"]
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-# The pinned CFRG reference code is imported by path and is untyped.
-module = ["fiat_shamir", "groups", "sigma_protocols", "test_vectors"]
+# Both pinned CFRG reference versions are untyped.
+module = ["fiat_shamir", "groups", "sigma_protocols", "test_vectors", "sigma_protocols_poc.*"]
 ignore_missing_imports = true
 
 [tool.setuptools.packages.find]

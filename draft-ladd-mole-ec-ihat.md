@@ -37,6 +37,8 @@ author:
     email: dmohan@gatech.edu
 
 normative:
+  SIGMA: I-D.irtf-cfrg-sigma-protocols
+  FIATSHAMIR: I-D.irtf-cfrg-fiat-shamir
   ARCH: I-D.draft-jms-mole-architecture
   HASH2CURVE: RFC9380
   I2OSP: RFC8017
@@ -61,7 +63,6 @@ normative:
         org: Standards for Efficient Cryptography Group (SECG)
 
 informative:
-  SIGMA: I-D.irtf-cfrg-sigma-protocols-03
   DETSIGS: I-D.irtf-cfrg-det-sigs-with-noise
   CDS94:
     title: "Proofs of Partial Knowledge and Simplified Design of Witness Hiding Protocols"
@@ -261,7 +262,7 @@ that can fail raises an error; the errors used in this document are listed in
 
 # Preliminaries {#preliminaries}
 
-The construction has two dependencies:
+The construction uses:
 
 Group:
 : A prime-order group implementing the interface in {{group}}. {{ciphersuites}}
@@ -338,12 +339,12 @@ DeserializeScalar(buf):
   `DeserializeError` if `buf` does not encode a `Scalar` in the range
   `[0, p-1]`.
 
-This document does not use the `RandomScalar()` member of
-{{Section 2.1 of OPRF}}. Every scalar that has to be unpredictable is instead
-obtained from `G.DeriveScalars` ({{derive-scalar}}), `G.DeriveNonces`
-({{derive-nonce}}), or `G.DeriveKeyPair` ({{keygen}}), each deterministic in
-its random input. Each algorithm is therefore a deterministic function of its
-random input, which the test vectors of {{test-vectors}} fix.
+`ScalarRng(p, random)` provides `random_scalar()`, which samples uniformly
+from `[0, p-1]`. Each attempt reads `ceil(log2(p) / 8)` bytes, interprets them
+as a big-endian integer, and rejects values outside that range. The byte
+source MUST be a CSPRNG. Other unpredictable scalars are derived with `G.DeriveScalars`,
+`G.DeriveNonces`, or `G.DeriveKeyPair`. The test vectors fix the random bytes
+consumed by each algorithm.
 
 ## Errors {#errors}
 
@@ -411,24 +412,16 @@ issuance and redemption contexts of {{context-binding}}: those are inputs to
 the protocol, chosen by its participants, whereas `ctx_proto` is fixed by the
 ciphersuite.
 
-Every hash this document computes, other than the round functions of the
-permutation `P` ({{permutation}}), is domain-separated by `ctx_proto`, which
-appears in its DST. `HashToGroup` and `HashToScalar` are so parameterized
-({{ciphersuites}}), as are `G.DeriveScalars` and `G.ExpandScalars`
-({{derive-scalar}}) and `G.DeriveNonces` ({{derive-nonce}}). Every algorithm
-below therefore depends
-on `ctx_proto`, even where it does not appear, and a value produced under one
-ciphersuite does not verify under another. The Python group instance `G`
-stores this context as `G.ctx_proto`. The group methods below use `self` for
-that instance, so the context is fixed when `G` is constructed.
+`ctx_proto` separates `HashToGroup`, `HashToScalar`, and the scalar and key
+derivations through their DSTs. The issuer proof includes it in the
+Fiat-Shamir session tag ({{proof-challenge}}). The permutation's round hashes
+are fixed by {{permutation}}. The Python group instance stores the context
+as `G.ctx_proto`; group methods use `self` for that instance.
 
 ## Deriving Scalars {#derive-scalar}
 
-The group method `G.DeriveScalars` derives `count` values in the scalar field
-of `G` from `Nseed` bytes of randomness `rand`. An algorithm that needs random
-scalars derives them all with one call, under an `info` string that names the
-algorithm. `rand` and `info` are hashed into a key, which is expanded into
-the scalars:
+`G.DeriveScalars` expands `Nseed` random bytes into `count` scalars under
+the algorithm's `info` label:
 
 ~~~python
 def DeriveScalars(
@@ -470,8 +463,7 @@ The two-stage derivation used here and in {{derive-nonce}} avoids the
 output-length limit of a single `hash_to_field` call using `expand_message_xmd`.
 XMD produces at most `255 * Nh` bytes per call, which allows at most 170 scalars
 with SHA-256 and `L = 48` (see `EC-IHAT(P-256, SHA-256)` {{ciphersuites}}).
-Although EC-IHAT's issuer-hiding proof needs fewer scalars, other protocols
-that share these methods need larger vectors.
+Protocols sharing these methods can require larger scalar vectors.
 
 ## Deriving Nonces {#derive-nonce}
 
@@ -1105,23 +1097,20 @@ The disjunction is proved over the statements
 
 of which the Client can answer branch `index`, where `Y[index] = delta * B`.
 
-A single branch is proved by the usual three moves: the Client draws a nonce
-`r` and commits `T = r * B`; the verifier sends a challenge `proof_challenge`;
-the Client answers `response = r - proof_challenge * delta`; and the verifier
-checks that `T = proof_challenge * Y[index] + response * B`.
+`BranchRelation(G, Y)` instantiates this relation of {{SIGMA}}, whose
+generator `G` is `B`:
 
-Read the other way round, that check determines the commitment from the
-challenge and the response:
+~~~
+Relation Branch(Y):
+  Witness: delta
+  Equations:
+    Y = delta * G
+~~~
+
+The Sigma simulator reconstructs each branch commitment from the shared
+challenge and response.
 
 ~~~python
-def BranchCommitment(
-    proof_challenge: Scalar,
-    response: Scalar,
-    Y: Element,
-) -> Element:
-    return proof_challenge * Y + G.ScalarMultGen(response)
-
-
 def Statements(
     anchor_set: Sequence[Element],
     X_hat: Element,
@@ -1129,20 +1118,9 @@ def Statements(
     return [X_hat - pkA for pkA in anchor_set]
 ~~~
 
-Two properties make this branch proof stackable in the sense of
-{{STACKSIG}}. First, a
-verifying commitment can be computed for any statement from a challenge and a
-response, by the function above, without knowing a witness; this is the
-extended honest-verifier zero-knowledge property. Second, the response is
-a fixed shift of the derived nonce `r`, and so is statistically close to
-uniform independently of the statement and witness; see
-{{security-considerations}}. One response can therefore be reused across
-branches without revealing which branch produced it.
-
-A Moderator given `proof_challenge` and one `response` can therefore compute
-an accepting commitment for every branch. Soundness comes from the commitment
-of {{pbvc}}: the Client fixes the commitment of one branch before the
-challenge exists and cannot change it afterwards.
+The simulator and statistically near-uniform response make this branch
+stackable {{STACKSIG}}. The partially binding commitment fixes one branch
+before the challenge, hiding which branch produced the shared response.
 
 ### Partially Binding Commitments {#pbvc}
 
@@ -1581,28 +1559,23 @@ def ComputeProofChallenge(
     for j in range(len(commitment_keys)):
         ck_enc += G.SerializeElement(commitment_keys[j])
 
-    proof_transcript = (
-        ProofStatement(
-            anchor_set,
-            X_hat,
-            endorsement,
-            ctx_iss,
-            ctx_red,
-            challenge_digest,
-        )
-        + ck_enc
-        + root
-        + b"IssuerProof"
+    statement = ProofStatement(
+        anchor_set, X_hat, endorsement,
+        ctx_iss, ctx_red, challenge_digest,
     )
-
-    return G.HashToScalar(proof_transcript)
+    tag = ctx_proto + b"-IssuerProof-Stacked-Shake128"
+    sponge = fiat_shamir.DuplexSponge(fiat_shamir.derive_session_id(tag))
+    sponge.absorb(statement)
+    sponge.absorb(ck_enc + root)
+    return G.scalar(fiat_shamir.decode_uint(
+        sponge.squeeze(G.Ns + 16), G.Order()
+    ))
 ~~~
 
 The length of the Anchor Set `n` is prefixed and `Element` encodings are
 fixed-length, so `anchor_set_enc` and `ck_enc` are unambiguous without length
 prefixes of their own; the number of commitment keys, `q = Depth(n)`, is
-determined by `n`. The label `"IssuerProof"` separates this transcript from the
-issuance transcript of {{challenge}}, which is hashed with the same function.
+determined by `n`.
 
 ### Proving {#prove-issuer}
 
@@ -1616,7 +1589,7 @@ def ProveIssuer(
     ctx_iss: bytes,
     ctx_red: bytes,
     challenge_digest: bytes,
-    rand: bytes,
+    rng: ScalarRng,
 ) -> tuple[Scalar, Scalar, Sequence[Element], Sequence[Scalar]]:
     if not 1 <= len(anchor_set) < 2**16:
         raise ValueError("Anchor Set must contain 1 to 65535 keys")
@@ -1624,28 +1597,11 @@ def ProveIssuer(
     q = Depth(len(anchor_set))
     if not 0 <= index < len(anchor_set):
         raise ValueError("index is outside the Anchor Set")
-    if len(rand) != Nseed:
-        raise ValueError("invalid issuer proof randomness length")
-
-    instance = ProofStatement(
-        anchor_set,
-        X_hat,
-        endorsement,
-        ctx_iss,
-        ctx_red,
-        challenge_digest,
+    commitment, branch_state = sigma_protocols.prover_commitment(
+        BranchRelation(G, Y[index]), [int(delta)], rng
     )
-    derived = G.DeriveNonces(
-        G.SerializeScalar(delta) + I2OSP(index, 2),
-        b"ProveIssuer",
-        instance,
-        rand,
-        2 * q + 1,
-    )
-    r = derived[0]
-    trapdoors = derived[1 : q + 1]
-    first_openings = derived[q + 1 :]
-    T = r * B
+    trapdoors = [G.scalar(rng.random_scalar()) for _ in range(q)]
+    first_openings = [G.scalar(rng.random_scalar()) for _ in range(q)]
 
     commitment_keys = GenerateVecBind(index, trapdoors)
     # First move: commit along the binding path; other leaves empty.
@@ -1653,7 +1609,7 @@ def ProveIssuer(
         commitment_keys,
         len(Y),
         index,
-        G.SerializeElement(T),
+        b"".join(G.SerializeElement(P) for P in commitment),
         first_openings,
     )
 
@@ -1668,23 +1624,26 @@ def ProveIssuer(
         root,
     )
 
-    response = r - proof_challenge * delta
+    responses = sigma_protocols.prover_response(
+        branch_state, int(proof_challenge)
+    )
 
     V = []
     for i in range(len(Y)):
-        commitment = BranchCommitment(proof_challenge, response, Y[i])
-        V.append(G.SerializeElement(commitment))
+        commitment = sigma_protocols.simulate_commitment(
+            BranchRelation(G, Y[i]), responses, int(proof_challenge)
+        )
+        V.append(b"".join(G.SerializeElement(P) for P in commitment))
     openings = VecEquivocateFromZero(
         commitment_keys, trapdoors, first_openings, V, index
     )
 
-    return (proof_challenge, response, commitment_keys, openings)
+    (response,) = responses
+    return (proof_challenge, G.scalar(response), commitment_keys, openings)
 ~~~
 
-`ProveIssuer` derives the nonce `r`, the trapdoors of the `q` commitment
-keys, and the `q` openings of its first move with one call to
-`G.DeriveNonces` ({{derive-nonce}}), with `delta` and `index` as the secret
-and the proof statement as the instance.
+`ProveIssuer` draws the Sigma nonce, then `q` trapdoors and `q` openings
+from `rng`. Each proof MUST consume fresh RNG output.
 
 The first move commits only the path from leaf `index` to the root: at each
 level the Client commits the value it holds on one side and an empty value
@@ -1721,12 +1680,15 @@ def VerifyIssuer(
     if len(openings) != q:
         return False
 
+    responses = [int(response)]
     V = []
     for i in range(n):
-        commitment = BranchCommitment(proof_challenge, response, Y[i])
-        if commitment.isIdentity():
+        commitment = sigma_protocols.simulate_commitment(
+            BranchRelation(G, Y[i]), responses, int(proof_challenge)
+        )
+        if any(P.isIdentity() for P in commitment):
             return False
-        V.append(G.SerializeElement(commitment))
+        V.append(b"".join(G.SerializeElement(P) for P in commitment))
 
     root = VecCommit(V, commitment_keys, openings)
 
@@ -1753,7 +1715,7 @@ over. Neither the branch commitments nor the interior nodes are transmitted.
 empty Anchor Set means the Moderator is misconfigured. It also
 rejects a branch commitment equal to the identity element, which
 `SerializeElement` cannot encode and which a Client can produce on its own
-branch by answering `response = -proof_challenge * delta`. An interior node
+branch by answering `response = proof_challenge * delta`. An interior node
 is the identity only for a Client that knows a discrete logarithm relation
 among `B`, `Q`, and `P(Q)` for the key `Q` of its level, which the binding
 property of {{pbvc}} rules out, so `VecCommit` does not check for it.
@@ -1762,9 +1724,9 @@ A proof produced by `ProveIssuer` is accepted by `VerifyIssuer`. On branch
 `index`,
 
 ~~~
-  proof_challenge * Y[index] + response * B
-    = proof_challenge * delta * B
-      + (r - proof_challenge * delta) * B
+  response * B - proof_challenge * Y[index]
+    = (r + proof_challenge * delta) * B
+      - proof_challenge * delta * B
     = r * B
 ~~~
 
@@ -1799,8 +1761,8 @@ def Redeem(
     if not 0 <= index < n:
         raise ValueError("index is outside the Anchor Set")
 
-    rand = random(2 * Nseed)
-    (delta,) = G.DeriveScalars(Seed(rand, 0), b"delta", 1)
+    rand = random(Nseed)
+    (delta,) = G.DeriveScalars(rand, b"delta", 1)
 
     X_hat = anchor_set[index] + delta * B
     s_hat = s + (c * y) * delta
@@ -1815,7 +1777,7 @@ def Redeem(
         ctx_iss,
         ctx_red,
         challenge_digest,
-        Seed(rand, 1),
+        ScalarRng(G.Order(), random),
     )
 
     return Redemption(
@@ -1929,9 +1891,9 @@ every derivation, is `Nseed = 48` bytes for the ciphersuite below.
 
 ## EC-IHAT(P-256, SHA-256)
 
-This ciphersuite uses P-256 (secp256r1) {{NISTCurves}} for the group and
-SHA-256 for the hash function, with `Nh = 32` and `s_in_bytes = 64`. The
-value of the ciphersuite identifier is `"P256-SHA256"`.
+This ciphersuite uses P-256 (secp256r1) {{NISTCurves}} and SHA-256, with
+`Nh = 32` and `s_in_bytes = 64`, except for the SHAKE128 issuer-proof
+transcript {{FIATSHAMIR}}. Its identifier is `"P256-SHA256"`.
 
 The interface of {{group}} is instantiated as follows.
 
@@ -2140,8 +2102,10 @@ resulting Endorsement against Anchor Sets of two keys, of five, and of
 one. Byte strings are in hexadecimal, wrapped at 64 digits with the
 continuation lines indented; integers are decimal.
 
-Every algorithm is a deterministic function of the bytes it draws from
-`random`. `derive.rand` is the `rand` argument of `G.DeriveScalars`; every
+The test byte stream uses the seeded SHAKE128 sponge of
+{{Section A.1 of SIGMA}} with tag `suite.prng_tag`; each `random(count)`
+call draws `Squeeze(count)`.
+`derive.rand` is the `rand` argument of `G.DeriveScalars`; every
 other `rand` entry is the concatenation of every `random` call the algorithm
 makes, in the order made, and an implementation replays it by serving those
 bytes in place of `random`.
@@ -2149,8 +2113,8 @@ bytes in place of `random`.
 For `G.GenerateKeyPair` the `rand` entry is the key seed; for `Commit`, the
 `Nseed` bytes of `(a, t, y)`; for `Challenge`, the `Nn` bytes of the
 nullifier and then the `Nseed` bytes of the blinding factors; and for
-`Redeem`, the `Nseed` bytes of `delta` and then the `Nseed` bytes of the
-issuer-hiding proof. The `commit.state` entry is the
+`Redeem`, the `Nseed` bytes of `delta` followed by the scalar RNG's bytes,
+including any rejected samples. The `commit.state` entry is the
 `AnchorState` `(a, y, t)` as
 `SerializeScalar(a) + SerializeScalar(y) + SerializeScalar(t)`, and the
 `challenge.state` entry is `nf + SerializeScalar(r1) + SerializeScalar(r2)`
@@ -2160,12 +2124,17 @@ SerializeScalar(c)`. `issue.Z` is `CreateContextBase(ctx_iss)`, and
 of {{wire}} or {{redemption-wire}}. The keys of each Anchor Set other than
 `key.pkA` were generated for the vectors. Every redemption presents the same
 Endorsement, which a Moderator would accept only once; each `nf` entry is the
-output of `VerifyRedemption`.
+output of `VerifyRedemption`. `proof.statement` and `proof.first_move` are
+the absorbed bytes; `proof.challenge` and `proof.response` encode scalars.
 
 ## Ciphersuite {#ec-ihat-tv-suite}
 
 ~~~
 suite.identifier = 503235362d534841323536
+suite.prng_tag =
+    5465737444524e472d5349474d412d50524f4f46532d7369676d612d70726f6f
+    66735f5368616b653132385f503235362d45432d4948415476312d503235362d
+    534841323536207465737420766563746f7273
 ~~~
 
 ## Scalar Derivation {#ec-ihat-tv-derive}
@@ -2173,28 +2142,28 @@ suite.identifier = 503235362d534841323536
 ~~~
 derive.info = 45432d49484154207465737420766563746f7273
 derive.rand =
-    35caeadd114fe2b6e3de7d4f2218945d5c4a330e9563376f8ac44bc14775ba75
-    54be242ad0e048032ff55604907693e7
+    caf8068662d6af3cb2dccacf772c15c109ae255d291cc3f5a5c1ff1b37823590
+    a2c690c4e0070e99b42573510cca9606
 derive.scalars =
-    f3504696233573f8189111eb5fca015633f3ec155005d6159d367b9abd05e001
-    8374a7a63cd6f59088b984ece9621d9eb279ec3b166a1dca0a4ade2703bfdb10
-    6fe6ded8c73bfb6ada8a5476c6775b3f01bd498fe7dff0b4968e2bed7148d89e
+    3158b7ffb0531dc78e2b1b527d641cdcbe64983d2ac93eae7725dcc9a5ea8f1f
+    da6be797c613e6ea469c075b898c0e23c97e5d12ea8217321df13019d4c628f2
+    69326f3276a0ee9a015553619dadd012cacb125ea0ec9d099b8997de80f8549c
 ~~~
 
 ## Key Pair {#ec-ihat-tv-key}
 
 ~~~
 key.rand =
-    fff81520add7b90fb45470d601bc701577c23a136e47bf17f25f509b28a41149
-    a8e96cb8e1bb68fbcf8367a690a430ba
+    335d51161c956d2690e2c623d4990624401ba29aba4f40c0001dd0b38c5cd83f
+    25365003ca4e09d653ec60e5816b1ced
 key.skA =
-    f9e911e97a24cf3fd425ea7d11845ff75b3dad0ab58997b54e3448a2aaf60979
+    6f97f985bac12f9e4992d890602790bdb522e0fd5d4983ad5d54680dec88f165
 key.pkA =
-    024d804bd96c34e6b1708374c9da148db973cc69e4920f9f6d32d3cdeec53758
-    3f
-key.P_pkA =
-    0275d05750b95cb2dc26b3a961ce6eb7e90b19f31388dfdb5654bc504541b1d8
+    0316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beadee39d6c
     b7
+key.P_pkA =
+    0309f514b2ca2aeb71ca188b25a082cb70e35a550c74bc1400a9fe632ac7f1af
+    da
 ~~~
 
 ## Issuance {#ec-ihat-tv-issue}
@@ -2210,39 +2179,39 @@ issue.Z =
     02f9a6afb059d15adcaec09ed5b5986bdbff2d2f48102a8e0d5340f32b135534
     5a
 issue.commit.rand =
-    0ba14197ea1f9b5f586cf5c3041288e81e9dc08fdefaf1c2aec55a90b7a2119b
-    fe112f9c69b25a25ba8778044c8b8193
+    82215ccf1b98f04ae67c3edbcd91c6c408a2cfeac074c3ff3f32cb4962ae10fc
+    1da01d0a95b55cff35ad40922b616a34
 issue.commit.state =
-    7c06761dde72d25f6271330c2a215ac13158ac77e47080592f5e34a5d143bb4b
-    129b59d6269a5f982b314865ca56fc7ecf907529ff1c2c0944e23b7e915d92fe
-    c34d0a3f8cd5d3e20875b244e1530bba5dbec428af00027d22039f7dda8db087
+    dd40c3fd8b834e9df94b605c95890b54ed1e032aa30bbd8f6f828be0be1c782e
+    6d9719681645c3b6b9351f137a402aa32a1b1c319b3967afd6c7496ba403db04
+    affef85551c9af9694d54a5f8786e35115650c0ba3a193597aaec44033c87246
 issue.commit.message =
-    033f90a0d4b5e1ea3f6c18976a84012bfbcbd8507f77c064ab7bd9fb60ab7f49
-    c803c38d94c9d4ff61f0e27f63099cfd7a0894f8829837b94fd7706e738f57e5
-    2bf4
+    025de085c9505211cee0fffc926324b9bc71e40f9c2adf5edffd402a867ddac4
+    18031ed78ca09a77a2492f9573b50033d9c0ffb8e5990dcef8bf30c6c137e8d6
+    d9c2
 issue.challenge.rand =
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
-    157dcf74f191746f856077f6eb58b77d46d82e07ffd44f96d5942622a779df2b
-    e02a4e2cae2ba49e86d969a38cfb0f29
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
+    72324a6b5cbcc95504539b910b7c0c8f7e518771ded5ed49aea789fe25aaf8e4
+    88d7cb6872786b3e28a12e5fdb9c6ca7
 issue.challenge.state =
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
-    f10fda352447af1471a9138cd978536c6a2ca4e1d0b8c6276d7c73295d1dc583
-    fc92457347bcb123e11829df470496cf285ab9dc788aea530f63de240798a4ee
-    098abe35e32374ccafd832471789a93d8b4e04c82897497528e07dc05f0d6624
-    b09aa9f4e511dd6d87a9df6cbf59dc076388ae8fa79962364d4e70102bcd22ff
-    f97e91e88b4fe26b2f6f80faa20499b2cc8448674d53792e386223cc1396dd19
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
+    8c81ba8b93701b37f5ef0042a53f4dff5c7f9742a56fb68a2a213bec0a664bb4
+    f0367c036b43fd813fc300efd16982890c05cc7239d00cfd1039b9e2e0da091d
+    d1b05bcddd0795ffe4fdeb005544f71fdeaa489c4f98e2d7a3da4904314f05a7
+    3ede4ced15815f9c6b255a2460cd2df9309fbb868c5dea0e4adbc8f571d05a69
+    8e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5107e5059
 issue.challenge.message =
-    838f0e04447101fc590f5ec39c90a8be7bd45329346c6216148a1467bc325eef
+    65ee8e8067a525d1586ac3731c0bf416682a240dc787c429bed4dee3342a0e03
 issue.response.message =
-    455e3d35da4bd2ce0930aacafdcbee388a9c0a753c2d35574853badb06ad7a7c
-    129b59d6269a5f982b314865ca56fc7ecf907529ff1c2c0944e23b7e915d92fe
-    c34d0a3f8cd5d3e20875b244e1530bba5dbec428af00027d22039f7dda8db087
+    ff49c5ad8055b1ad255397698c4cd1918ab93c952fd89e090fb9feb126468217
+    6d9719681645c3b6b9351f137a402aa32a1b1c319b3967afd6c7496ba403db04
+    affef85551c9af9694d54a5f8786e35115650c0ba3a193597aaec44033c87246
 issue.endorsement =
-    f97e91e88b4fe26b2f6f80faa20499b2cc8448674d53792e386223cc1396dd19
-    5962f7763329f82b5cc83a13fcadc9469b22d6963ccae504e01eb122b3583252
-    2718a87ea08bc1c93febf220569485c963a24ef239a16f816cf6f3119b8575c1
-    c966ac47b7faf614ac00a21a8f1d96fbf2688d96bb91c048141790f793721495
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
+    8e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5107e5059
+    698a57a084c3ffeea6a831bd7d679c1ac488c36dcd27033b5bdca16e53350322
+    7f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64adfeb8392d
+    f0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d49ebe89a51
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
 ~~~
 
 ## Redemption Against 2 Anchors {#ec-ihat-tv-redeem2}
@@ -2250,32 +2219,55 @@ issue.endorsement =
 ~~~
 redeem2.index = 1
 redeem2.anchor_set =
-    02eb95f5cedca77363bcb9808b656de3082c23d67506f96c717952e8cce9d240
-    a8024d804bd96c34e6b1708374c9da148db973cc69e4920f9f6d32d3cdeec537
-    583f
+    03ce5a8a3ae23769af8ed4c79a2e31e13cd01c6c4b14e34e90d6a47e1dd69a53
+    260316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beadee39d
+    6cb7
 redeem2.challenge_digest =
     45432d49484154207465737420766563746f7273206368616c6c656e67652064
     6967657374
 redeem2.rand =
-    bb214c063c44660b2193e4ff68f6acb3643d54257e6a03f27d7162b210794faa
-    40d383b6ed9f37de84973d1232dd3ce30106ddb4ed4f130968ddc9d54066d004
-    1ce24800e438f27ff3aa9c3fa1575f10cee63ab4bbac324a1a4895786f016573
+    db4cafd64ec00b3de3f0faa74238e91aa0e2b5d15aae880376aea24653dd43d5
+    58b98bb624036783d7b7e033cd387d8149ba9c2caf88f5619b8e81cd2d7c94e8
+    a28c46539aebecd9d5037142aef1d2c244a4e598b643c7b3bac94fa7dcf4422b
+    beceb4cb181843b009056bf2524d088a0e46c375ffad4f81ac3de3fc963975a0
+    c5fd20783d2004712c8984d017bbb3ed
 redeem2.delta =
-    d3aca91a849c8f30aa7a3f31842ff2bb535b6b34d676c7cd77c5a0125e72db28
+    de789e0bf60dcb449d7a038acf897111872dd03f8a1026f5e0ed0b3f2633891a
 redeem2.message =
-    029dc60bb0c07274bb09cff84e5202354bc5116b9f56f4776ad74a6f296428c4
-    7ef97e91e88b4fe26b2f6f80faa20499b2cc8448674d53792e386223cc1396dd
-    19de7841f140ca998aef6a9862b3e49c5c64a22dcd1c4dc017a8e1de28238614
-    192718a87ea08bc1c93febf220569485c963a24ef239a16f816cf6f3119b8575
-    c1c966ac47b7faf614ac00a21a8f1d96fbf2688d96bb91c048141790f7937214
-    951e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915e
-    d9dcdb1bf2752d262faa01e23f63177aab005ca60ef098b466ba32c4c09b13c5
-    5f68ce1afdfbc9550f9e4f6aca1b57cd42e9607f199b96f3835d986364aec9b2
-    4021026202ce942dc5798ae14695d4ca00e2955493c40a0dbce1c068e8ad3e73
-    345128206ff15e6c7ae1ad15f0e8419c98b5f3d8608f7997489f1aa2d3fd7e01
-    6b9365c8
+    02d792f6505add9fddf59bcb1987643072c7814223ee7f18d07a827ef6c2a085
+    898e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5107e50
+    59a751571af4c52424ea66139d98abcb4091b937434b4037af71480f6a018de9
+    b87f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64adfeb839
+    2df0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d49ebe89a
+    51c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d676
+    2448996a7f46490d79e528bdf53cfd6c9518d7cd5ab9614ccc0c424737d5b746
+    211f13bf74950adc54d46dcfb84f346c3eaa3f2089c070c47ff2b5421d53d441
+    6c21031369f2225d0e1e4c9c31ccffa376f1e7bddaf9453be5b9d8bb8fdd999c
+    736084209a15bb9be3afdf8b396e64ac5b977e84081fc3278e88b283e4c8f582
+    f8a12864
+redeem2.proof.statement =
+    000203ce5a8a3ae23769af8ed4c79a2e31e13cd01c6c4b14e34e90d6a47e1dd6
+    9a53260316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beade
+    e39d6cb702d792f6505add9fddf59bcb1987643072c7814223ee7f18d07a827e
+    f6c2a085898e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6
+    c5107e5059a751571af4c52424ea66139d98abcb4091b937434b4037af71480f
+    6a018de9b87f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64
+    adfeb8392df0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d
+    49ebe89a510020c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43
+    461b7729d67624002545432d49484154207465737420766563746f7273206973
+    7375616e636520636f6e74657874002745432d49484154207465737420766563
+    746f727320726564656d7074696f6e20636f6e74657874002545432d49484154
+    207465737420766563746f7273206368616c6c656e676520646967657374
+redeem2.proof.first_move =
+    031369f2225d0e1e4c9c31ccffa376f1e7bddaf9453be5b9d8bb8fdd999c7360
+    840342a9491a86599b4877035df442d3915470dfe7353a3b0469a79e57814cc8
+    fc55
+redeem2.proof.challenge =
+    48996a7f46490d79e528bdf53cfd6c9518d7cd5ab9614ccc0c424737d5b74621
+redeem2.proof.response =
+    1f13bf74950adc54d46dcfb84f346c3eaa3f2089c070c47ff2b5421d53d4416c
 redeem2.nf =
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
 ~~~
 
 ## Redemption Against 5 Anchors {#ec-ihat-tv-redeem5}
@@ -2283,39 +2275,72 @@ redeem2.nf =
 ~~~
 redeem5.index = 3
 redeem5.anchor_set =
-    027c0c7a8f7ebc13b50e2392c122f9a66799a1e71189a86a0d30b492bfaa371a
-    7802d8a8886b22bee6d1777f8c76a695d477a3c60a0962a4cd8a02cc4e6431f3
-    40b7025f2dc1fe0b5573ebf4ce1f1ae0492350fdcc04d5ba2b48c8b21f73cb63
-    5fa99d024d804bd96c34e6b1708374c9da148db973cc69e4920f9f6d32d3cdee
-    c537583f03affc2c254d196c3effcd4e69667bc152370df56313b19c03af3f31
-    0f4b6a87f2
+    03f5af2e1ec616d13008d8421ee53b3c00a0cdd82d8b98653ac258e6f73027d8
+    8a02da631ff7721b335d9f9d8d9b429562479a5c96cf7a8ea20b963c4fa582da
+    2a4f0345389089b138bac26a7ffb894a0bf2877069698d7c616794d36bc7ff24
+    a7f3c60316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beade
+    e39d6cb7032e622b1e618bab230c129e5aa1ae723944d5f10daa2214a98b1f8f
+    86a0257131
 redeem5.challenge_digest =
     45432d49484154207465737420766563746f7273206368616c6c656e67652064
     6967657374
 redeem5.rand =
-    558fe7711d3f49116fd154a013e42aaf828ebb19e9e2352819990100eb1c1c9a
-    abf55df1e84433158c6876394920204f12fd2b344628dfc2748d70d3aa80aa23
-    0608494028ab6ec5236a2bf4876c767dd834ca244fb1af8ce935c346cafa1005
+    38667b77065d38b7909a9db92f6dad74eab4086c530dac736217c415d60c7210
+    d0fe57164b1ae50c4cf2a2d75afaf021c0d62cc017dd062bcccf60669fb22608
+    1d09a78e32fbdcc74ebe3bad3991556b2cd7da4048f8c7231b082502ff01a283
+    13481746cb9bceaff6ad65defb47dc706fdc4e1071149d3527d7282c4425b8e6
+    6e6d92e73c783bf1eacac341347e5b1cbd233356d3519999d2a7ddc2070263f0
+    ff2ebf3db100c4b6452573bc702bd147cbcd04100593c1f2fe15848d1fe6f740
+    8e0f51173494cfcf0f99af06070b21fd1fe271bf328fed7249336c15a935e467
+    95cef810538f0235b9ddc26660e5b86ed923e3b162b448ecb9a72c58aedaaac0
+    c44d2312ce25f2eeaf74126f09af8760
 redeem5.delta =
-    b8efd6a9a93354b0ef988ba6add03fbb843c83f7d776c5088e80537440776855
+    df590b45a778f21fb1073c993c39ee0e3da57d4f72d6691362d1419bd40e8443
 redeem5.message =
-    036e54617195473504812e14b44912097f62b6f7d72f7e88b6e571bc41a0394a
-    7cf97e91e88b4fe26b2f6f80faa20499b2cc8448674d53792e386223cc1396dd
-    196851575c8c96e72bc1b05cc88fe39d9f6c5df5c435aa7174be1e0d055d3df2
-    662718a87ea08bc1c93febf220569485c963a24ef239a16f816cf6f3119b8575
-    c1c966ac47b7faf614ac00a21a8f1d96fbf2688d96bb91c048141790f7937214
-    951e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915e
-    d950529d143f3c4f71f4270f4d7f84b9c3d2b1d1c5daa4c0caf8ee1d338885f1
-    a4691136fa0520c546bbff2a00faf6a012faf8c281ee8385c0d6a8116e85a2c8
-    704063038d292aa5b69f1dea681c1f753f5d53f9d10b45bb399cee7b1fc6531d
-    72b908c1027b75353c0b05b768798410106bb01a761634cc29423c8b45e96b3a
-    f1441349bb037610019efbae269ac174e983ecae9ffa9c73e225e8ba54b706d7
-    c164e4392e1540609574c0a33b601e403d4fd5bbf057fd6e5d05f11fb9168629
-    9a16416ae73880abd3d3ddef893007f0933b35454109117b243e8ff280c6435e
-    dcf1087b97724a42a805bd91e9545402352ca0200f3bdcd0117ad57684009761
-    b065ee322027e03f
+    03dfe73ef2c4ce02ffdecca5e9165380b1c1972c4935a6079faaf3011a5f8109
+    748e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5107e50
+    590a186e64625834717695c0c9a4fbf921785a06774986154c6303f4d94f2834
+    007f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64adfeb839
+    2df0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d49ebe89a
+    51c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d676
+    24b2df4a65b78f14364d59874163229a2c6bcc29f266c2337d4448576820ecfa
+    f6831bf16a91616c2c42f56a55ff45759f9d12112b991e355e7ac09fbcc0488d
+    8e4063027f01ae94d9e05c5b3adef596627151ee580ef49d0e3099dbad73b7a2
+    050bf3650336a3051c948daf3d5e326d8bf8a39e5762404255516fdf8e7f0330
+    127a3dd4ec03f535859e68b9b62097b0055777717e19953fa9647fa0548faab9
+    8feadf8703fc4060333e5b4667a1d7db944ed3b9b5459d960dce42cddac5dc14
+    396dabde8b084fce2992a5ec9e5d2335ccd7072228f9e565e07f3f32b0bfc5c3
+    31838899c8a23c57f833b92f48a18a815a7103d0b848c91fa2f74ad460a3982a
+    aedc803842350869
+redeem5.proof.statement =
+    000503f5af2e1ec616d13008d8421ee53b3c00a0cdd82d8b98653ac258e6f730
+    27d88a02da631ff7721b335d9f9d8d9b429562479a5c96cf7a8ea20b963c4fa5
+    82da2a4f0345389089b138bac26a7ffb894a0bf2877069698d7c616794d36bc7
+    ff24a7f3c60316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4b
+    eadee39d6cb7032e622b1e618bab230c129e5aa1ae723944d5f10daa2214a98b
+    1f8f86a025713103dfe73ef2c4ce02ffdecca5e9165380b1c1972c4935a6079f
+    aaf3011a5f8109748e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281
+    d45df6c5107e50590a186e64625834717695c0c9a4fbf921785a06774986154c
+    6303f4d94f2834007f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b
+    61ad64adfeb8392df0bc7baef7d8105487e543221f1777cd23979cf8c1987366
+    959e1d49ebe89a510020c7cc17482fe923d476812c2b3c543eb57357fe5c4767
+    3b7d43461b7729d67624002545432d49484154207465737420766563746f7273
+    2069737375616e636520636f6e74657874002745432d49484154207465737420
+    766563746f727320726564656d7074696f6e20636f6e74657874002545432d49
+    484154207465737420766563746f7273206368616c6c656e6765206469676573
+    74
+redeem5.proof.first_move =
+    027f01ae94d9e05c5b3adef596627151ee580ef49d0e3099dbad73b7a2050bf3
+    650336a3051c948daf3d5e326d8bf8a39e5762404255516fdf8e7f0330127a3d
+    d4ec03f535859e68b9b62097b0055777717e19953fa9647fa0548faab98feadf
+    8703fc026563bf0df2487bda6ceb4cb354a11c47a89bef317e2cbe7bec967cdc
+    a8b6b72f
+redeem5.proof.challenge =
+    b2df4a65b78f14364d59874163229a2c6bcc29f266c2337d4448576820ecfaf6
+redeem5.proof.response =
+    831bf16a91616c2c42f56a55ff45759f9d12112b991e355e7ac09fbcc0488d8e
 redeem5.nf =
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
 ~~~
 
 ## Redemption Against 1 Anchor {#ec-ihat-tv-redeem1}
@@ -2323,29 +2348,48 @@ redeem5.nf =
 ~~~
 redeem1.index = 0
 redeem1.anchor_set =
-    024d804bd96c34e6b1708374c9da148db973cc69e4920f9f6d32d3cdeec53758
-    3f
+    0316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beadee39d6c
+    b7
 redeem1.challenge_digest =
     45432d49484154207465737420766563746f7273206368616c6c656e67652064
     6967657374
 redeem1.rand =
-    0ab3d707e39d461b2861cb6e8e6a2c6c3bf2640081448678f846db0886fd053b
-    4dd223e71416f52740000183803b28f7a55ad488794504e01619d2f2600ec071
-    5ff5bbe0b582a64a6f2db846184d541ab636e578683fcb9b9acc2ab1bbf1bdac
+    fea0c3af11c354bae6e9523ef070e18bdeb3e1324076d9d690ed060ae1baed16
+    032c0600000b61ab599dbdb79e417eb04717fe1cec716aff4bc2517989932e39
+    0149f1bb8bb6278da44c9d7df4fdd01e
 redeem1.delta =
-    ff8c0a8d5403241b69df67b3ef9f16474021cb373a4715dc5426ef490e5231c3
+    37edb8b14bf1ecd9da95072b01e3fa8992e5e590738fd4a17a824dfb6bfa61be
 redeem1.message =
-    03300196a535ec07e6d8462cc80360e9630ca3a6d5d3a2b67fa241f6a929c816
-    a5f97e91e88b4fe26b2f6f80faa20499b2cc8448674d53792e386223cc1396dd
-    19128120835a8453057e46c2ecbaf20f7dd97d30a94480e62dcc26c8425ef305
-    182718a87ea08bc1c93febf220569485c963a24ef239a16f816cf6f3119b8575
-    c1c966ac47b7faf614ac00a21a8f1d96fbf2688d96bb91c048141790f7937214
-    951e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915e
-    d9c2dcc7d873582ac78015ba03d96201b2298130e72106175eff6662cf33ed95
-    8daf5bb5d6a461ab7e310351640c454fbc9fb654c64c1f7b53fffd44c018a92f
-    830000
+    03b28b2b38375aade9a3205e4bdb2f4486e9b35b3c8844678321e65bc2c64e47
+    af8e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5107e50
+    598fb85a7a6a8f7e78629bacd9650d6721a4d51120b10e6c582868752831a212
+    f77f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64adfeb839
+    2df0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d49ebe89a
+    51c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d676
+    24a42866c963257217a85e539924dd41df60490f5ca1df633e8afdb242c1a9c0
+    6e685a96ec929d346e779acf8df14fb88735307cb8e67c4b2cdb01087a87de8c
+    570000
+redeem1.proof.statement =
+    00010316d247e2f838994ef3229c44647938055c918c0c59c75a71ba4beadee3
+    9d6cb703b28b2b38375aade9a3205e4bdb2f4486e9b35b3c8844678321e65bc2
+    c64e47af8e9c84b10493bea371abe3f0f0d972b01db6cb27569e7281d45df6c5
+    107e50598fb85a7a6a8f7e78629bacd9650d6721a4d51120b10e6c5828687528
+    31a212f77f185fd6758c0341dedfa8ff24d28f7bae7ccb339e1ae31b61ad64ad
+    feb8392df0bc7baef7d8105487e543221f1777cd23979cf8c1987366959e1d49
+    ebe89a510020c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d4346
+    1b7729d67624002545432d49484154207465737420766563746f727320697373
+    75616e636520636f6e74657874002745432d4948415420746573742076656374
+    6f727320726564656d7074696f6e20636f6e74657874002545432d4948415420
+    7465737420766563746f7273206368616c6c656e676520646967657374
+redeem1.proof.first_move =
+    02ec510deeff303c4a52b328006c89f2f4c090d35bef7757e67f6e94eef083f1
+    d4
+redeem1.proof.challenge =
+    a42866c963257217a85e539924dd41df60490f5ca1df633e8afdb242c1a9c06e
+redeem1.proof.response =
+    685a96ec929d346e779acf8df14fb88735307cb8e67c4b2cdb01087a87de8c57
 redeem1.nf =
-    1e431d9d3344384352c666d070c4c56c55ccb150b6765addbdb264c0c3915ed9
+    c7cc17482fe923d476812c2b3c543eb57357fe5c47673b7d43461b7729d67624
 ~~~
 
 # Acknowledgments
