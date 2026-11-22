@@ -11,12 +11,14 @@ from .ciphersuite import P256Scalar as Scalar
 from .common import I2OSP
 from .protocol import (
     Commitment,
-    Depth,
     Endorsement,
     G,
     Nn,
+    Policy,
+    Receipt,
     Redemption,
     Response,
+    Row,
 )
 
 
@@ -135,40 +137,98 @@ def DecodeEndorsement(data: bytes) -> Endorsement:
     return endorsement
 
 
-def EncodeRedemption(redemption: Redemption) -> bytes:
+def EncodePolicy(policy: Policy) -> bytes:
     return (
-        G.SerializeElement(redemption.X_hat)
-        + EncodeEndorsement(redemption.shown)
-        + G.SerializeScalar(redemption.proof_challenge)
-        + G.SerializeScalar(redemption.response)
-        + _vector(
-            b"".join(G.SerializeElement(Q) for Q in redemption.commitment_keys)
-        )
-        + _vector(b"".join(G.SerializeScalar(o) for o in redemption.openings))
+        _vector(policy.moderator_id)
+        + I2OSP(policy.epoch, 8)
+        + I2OSP(policy.start, 8)
+        + I2OSP(policy.end, 8)
+        + G.SerializeElement(policy.W)
+        + _vector(b"".join(G.SerializeElement(P) for P in policy.anchor_set))
     )
 
 
-def DecodeRedemption(data: bytes, n: int) -> Redemption:
-    """Decode a redemption against an Anchor Set of `n` keys."""
+def DecodePolicy(data: bytes) -> Policy:
     reader = Reader(data)
-    X_hat = reader.element()
-    shown = reader.endorsement()
-    proof_challenge = reader.scalar()
-    response = reader.scalar()
+    moderator_id = reader.vector()
+    epoch = int.from_bytes(reader.take(8), "big")
+    start = int.from_bytes(reader.take(8), "big")
+    end = int.from_bytes(reader.take(8), "big")
+    W = reader.element()
     keys = reader.vector()
-    openings = reader.vector()
     reader.finish()
 
-    q = Depth(n)
-    if len(keys) != q * G.Ne or len(openings) != q * G.Ns:
-        raise DeserializeError("vector lengths do not match the Anchor Set")
+    if len(moderator_id) >= 2**16:
+        raise DeserializeError("moderator_id is too long")
+    n, remainder = divmod(len(keys), G.Ne)
+    if remainder != 0 or not 1 <= n < 2**16:
+        raise DeserializeError("Anchor Set must contain 1 to 65535 keys")
     keys_reader = Reader(keys)
-    openings_reader = Reader(openings)
-    return Redemption(
-        X_hat,
-        shown,
-        proof_challenge,
-        response,
-        [keys_reader.element() for _ in range(q)],
-        [openings_reader.scalar() for _ in range(q)],
+    return Policy(
+        moderator_id,
+        epoch,
+        start,
+        end,
+        W,
+        [keys_reader.element() for _ in range(n)],
     )
+
+
+def EncodeRow(row: Row) -> bytes:
+    if len(row.pok) != 2 * G.Ns:
+        raise ValueError("row proof has the wrong length")
+    return G.SerializeElement(row.A) + G.SerializeScalar(row.e) + row.pok
+
+
+def DecodeRow(data: bytes) -> Row:
+    reader = Reader(data)
+    A = reader.element()
+    e = reader.scalar()
+    pok = reader.take(2 * G.Ns)
+    reader.finish()
+    return Row(A, e, pok)
+
+
+def EncodeRedemption(redemption: Redemption) -> bytes:
+    if len(redemption.nf) != Nn:
+        raise ValueError(f"nullifier must be exactly {Nn} bytes")
+    if len(redemption.pok) != 5 * G.Ns:
+        raise ValueError("redemption proof has the wrong length")
+    return (
+        G.SerializeElement(redemption.K)
+        + G.SerializeScalar(redemption.c)
+        + G.SerializeElement(redemption.T)
+        + G.SerializeScalar(redemption.y)
+        + G.SerializeScalar(redemption.t)
+        + redemption.nf
+        + G.SerializeElement(redemption.U)
+        + redemption.pok
+    )
+
+
+def DecodeRedemption(data: bytes) -> Redemption:
+    reader = Reader(data)
+    K = reader.element()
+    c = reader.scalar()
+    T = reader.element()
+    y = reader.scalar()
+    t = reader.scalar()
+    nf = reader.take(Nn)
+    U = reader.element()
+    pok = reader.take(5 * G.Ns)
+    reader.finish()
+    return Redemption(K, c, T, y, t, nf, U, pok)
+
+
+def EncodeReceipt(receipt: Receipt) -> bytes:
+    if len(receipt.pok) != 2 * G.Ns:
+        raise ValueError("receipt proof has the wrong length")
+    return G.SerializeElement(receipt.V) + receipt.pok
+
+
+def DecodeReceipt(data: bytes) -> Receipt:
+    reader = Reader(data)
+    V = reader.element()
+    pok = reader.take(2 * G.Ns)
+    reader.finish()
+    return Receipt(V, pok)

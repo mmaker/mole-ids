@@ -1,18 +1,19 @@
 # Reference implementation
 
-Python reference implementations of EC-IHAT and EC-ACT. EC-ACT's proofs run on the
-CFRG reference implementation of the Sigma Protocols and Fiat-Shamir drafts,
-which is a Git submodule. Initialize it from the repository root:
+Python reference implementations of EC-IHAT and EC-ACT. Their proofs run on
+separate pinned revisions of the CFRG Sigma Protocols and Fiat-Shamir
+reference implementation. Initialize it from the repository root:
 
 ```sh
-git submodule update --init poc/vendor/sigma-protocols
+git submodule update --init poc/vendor/sigma-protocols poc/vendor/sigma-protocols-ihat
 ```
 
-Then, from this directory:
+EC-IHAT imports the `sigma_protocols_poc` package installed from its pinned
+checkout; EC-ACT retains its older reference modules. From this directory:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'
+.venv/bin/pip install ./vendor/sigma-protocols-ihat/poc -e '.[test]'
 .venv/bin/python -m ec_act.demo
 .venv/bin/python -m ec_act.vectors
 .venv/bin/python -m ec_ihat.vectors
@@ -44,13 +45,5 @@ checkers to reject scalars and elements from a different ciphersuite.
 This is a specification demo, not production cryptography. The Python code
 is not constant-time and does not securely erase secrets.
 
-EC-IHAT's commitment key generation walks the public edge from `Q` to `P(Q)`
-in either direction, evaluating both byte-permutation directions at every
-step. Tests check that the operation schedule agrees for both orientations
-of the same edge and that existing proof outputs are preserved. These are
-functional checks, not timing guarantees: production implementations need
-constant-time selection, encoding validity checks, serialization, and group
-arithmetic, as well as constant-time handling of the rest of the issuer path.
-
-See [vendor/README.md](vendor/README.md) for the pinned upstream revision.
+See [vendor/README.md](vendor/README.md) for EC-ACT's upstream revision.
 Upstream code is imported unchanged and is not part of our lint targets.

@@ -69,4 +69,5 @@ def test_ec_ihat_snippets_match_implementation():
     assert expected
     for name, definition in expected.items():
         assert actual[name] == definition, name
-    assert protocol.keys() <= expected.keys()
+    # The draft specifies ProveKey in prose.
+    assert protocol.keys() <= expected.keys() | {"ProveKey"}

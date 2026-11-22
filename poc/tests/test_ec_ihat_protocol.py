@@ -1,23 +1,19 @@
 import pytest
 
 import ec_ihat.protocol as protocol
+from ec_ihat.ciphersuite import DeriveError
 from ec_ihat.protocol import (
     Challenge,
     Commit,
     Endorsement,
     Finalize,
-    ProveIssuer,
+    Policy,
     Respond,
     Response,
+    Row,
     Verify,
     VerifyError,
-    GenerateVecBind,
-    CommitValAtPlace,
-    VecEquivocateFromZero,
-    VecCommit,
 )
-
-from ec_ihat.common import random
 
 def _issue(ctx_iss=b"epoch-1", ctx_red=b"moderator-1"):
     skA, pkA = protocol.G.DeriveKeyPair(bytes(range(48)), b"anchor")
@@ -70,153 +66,384 @@ def test_respond_rejects_zero_challenge():
         Respond(skA, state, protocol.G.scalar(0))
 
 
-# TODO: Remove these smoke tests once end-to-end tests exercise these functions.
-def test_commit_step_runs_without_raising(monkeypatch):
-    monkeypatch.setattr(protocol.G, "P", lambda point: point)
-    protocol.CommitStep(
-        protocol.G.Generator(),
-        bytes(protocol.Nseed),
-        bytes([1]) * protocol.Nseed,
-        protocol.Scalar(1),
-    )
+CONTEXTS = (b"epoch-1", b"moderator-1", b"digest")
 
 
-@pytest.mark.parametrize("bind_left", [False, True])
-def test_generate_step_preserves_key_and_trapdoor(bind_left):
-    secret = protocol.Scalar(12345)
-    T = secret * protocol.B
-    expected = protocol.G.Pinv(T) if bind_left else T
-    assert protocol.GenerateStep(bind_left, secret) == expected
+def _policy(size, index, pkA):
+    G = protocol.G
+    anchor_set = [G.ScalarMultGen(protocol.Scalar(1000 + i)) for i in range(size)]
+    anchor_set[index] = pkA
+    x, W = G.DeriveKeyPair(bytes(range(1, 49)), b"policy")
+    policy = Policy(b"moderator", 7, 100, 200, W, anchor_set)
+    return x, policy, protocol.CertifyAnchorSet(x, policy)
 
 
-@pytest.mark.parametrize("bind_left", ["left", "right", None, 0, 1])
-def test_generate_step_rejects_non_boolean_direction(bind_left):
-    with pytest.raises(ValueError, match="bind_left must be a boolean"):
-        protocol.GenerateStep(bind_left, protocol.Scalar(12345))
-
-
-def test_equivocate_step_runs_without_raising():
-    protocol.EquivocateStep(
-        b"1",
-        b"2",
-        protocol.Scalar(3),
-        protocol.Scalar(4),
-    )
-
-
-def test_vec_commit_runs_without_raising(monkeypatch):
-    protocol.VecCommit(
-        [bytes(protocol.Nseed), bytes([1]) * protocol.Nseed],
-        [protocol.G.Generator()],
-        [protocol.Scalar(1)],
-    )
-
-
-def test_compute_proof_challenge_runs_without_raising():
+def _redeem(size=3, index=1):
     _, pkA, endorsement = _issue()
-    protocol.ComputeProofChallenge(
-        [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))],
-        pkA,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-        [protocol.G.Generator()],
-        protocol.G.SerializeElement(protocol.G.Generator()),
-    )
+    x, policy, rows = _policy(size, index, pkA)
+    protocol.VerifyPolicy(policy, rows)
+    redemption = protocol.Redeem(policy, rows, index, endorsement, *CONTEXTS)
+    return x, policy, rows, endorsement, redemption
 
 
-def test_prove_issuer_runs_without_raising(monkeypatch):
-    _, pkA, endorsement = _issue()
-    delta = protocol.Scalar(3)
-    X_hat = pkA + delta * protocol.G.Generator()
-
-    ProveIssuer(
-        [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))],
-        0,
-        delta,
-        X_hat,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-        bytes(protocol.Nseed),
-    )
+@pytest.mark.parametrize(
+    "size, index", [(1, 0), (2, 0), (3, 2), (5, 1), (5, 4), (8, 3)]
+)
+def test_redemption_end_to_end(size, index):
+    x, policy, _, endorsement, redemption = _redeem(size, index)
+    assert len(redemption.pok) == 5 * protocol.G.Ns
+    assert protocol.VerifyRedemption(
+        x, policy, redemption, *CONTEXTS
+    ) == endorsement.nf
 
 
-def test_verify_issuer_runs_without_raising(monkeypatch):
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-
-    protocol.VerifyIssuer(
-        anchor_set,
-        pkA,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-        protocol.Scalar(1),
-        protocol.Scalar(2),
-        [protocol.G.Generator()],
-        [protocol.Scalar(3)],
-    )
-
-
-def test_redeem_runs_without_raising(monkeypatch):
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-
-    monkeypatch.setattr(
-        protocol,
-        "ProveIssuer",
-        lambda *args: (
-            protocol.Scalar(1),
-            protocol.Scalar(2),
-            [protocol.G.Generator()],
-            [protocol.Scalar(3)],
-        ),
-    )
-
-    protocol.Redeem(
-        anchor_set,
-        0,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-    )
-
-
-def test_verify_redemption_runs_without_raising(monkeypatch):
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-    delta = protocol.Scalar(3)
-    X_hat = pkA + delta * protocol.G.Generator()
-    shown = Endorsement(
+def test_redemption_does_not_reveal_the_stored_endorsement():
+    _, _, _, endorsement, redemption = _redeem()
+    assert redemption[1:6] == (
         endorsement.c,
-        endorsement.s + (endorsement.c * endorsement.y) * delta,
+        protocol.G.ScalarMultGen(endorsement.s)
+        - (endorsement.c * endorsement.y) * _issue()[1],
         endorsement.y,
         endorsement.t,
         endorsement.nf,
     )
-    redemption = protocol.Redemption(
-        X_hat,
-        shown,
-        protocol.Scalar(1),
-        protocol.Scalar(2),
-        [protocol.G.Generator()],
-        [protocol.Scalar(3)],
+
+
+def test_redemptions_of_one_endorsement_use_fresh_randomness():
+    _, pkA, endorsement = _issue()
+    _, policy, rows = _policy(3, 1, pkA)
+    first = protocol.Redeem(policy, rows, 1, endorsement, *CONTEXTS)
+    second = protocol.Redeem(policy, rows, 1, endorsement, *CONTEXTS)
+    assert first.K != second.K
+    assert first.U != second.U
+    assert first.pok != second.pok
+    assert first[1:6] == second[1:6]
+
+
+def _tampered_redemptions(x, policy, redemption):
+    G = protocol.G
+    one = protocol.Scalar(1)
+    pok = redemption.pok
+    others = list(policy.anchor_set)
+    others[0] = G.ScalarMultGen(protocol.Scalar(77))
+    yield "other policy key", x + one, policy, redemption, CONTEXTS
+    yield "other anchor set", x, policy._replace(
+        anchor_set=others), redemption, CONTEXTS
+    if len(policy.anchor_set) > 1:
+        yield "reordered anchor set", x, policy._replace(
+            anchor_set=policy.anchor_set[::-1]), redemption, CONTEXTS
+    for name, changed in [
+        ("moderator_id", policy._replace(moderator_id=b"other")),
+        ("epoch", policy._replace(epoch=policy.epoch + 1)),
+        ("start", policy._replace(start=policy.start + 1)),
+        ("end", policy._replace(end=policy.end + 1)),
+    ]:
+        yield name, x, changed, redemption, CONTEXTS
+    yield "other ctx_iss", x, policy, redemption, (b"epoch-2",) + CONTEXTS[1:]
+    yield "other ctx_red", x, policy, redemption, (
+        CONTEXTS[0], b"moderator-2", CONTEXTS[2])
+    yield "other challenge_digest", x, policy, redemption, CONTEXTS[:2] + (b"x",)
+    for name, changed in [
+        ("K", redemption._replace(K=redemption.K + G.Generator())),
+        ("c", redemption._replace(c=redemption.c + one)),
+        ("T", redemption._replace(T=redemption.T + G.Generator())),
+        ("y", redemption._replace(y=redemption.y + one)),
+        ("t", redemption._replace(t=redemption.t + one)),
+        ("nf", redemption._replace(nf=bytes(32))),
+        ("U", redemption._replace(U=redemption.U + G.Generator())),
+        ("pok truncated", redemption._replace(pok=pok[:-1])),
+        ("pok extended", redemption._replace(pok=pok + b"\0")),
+        ("pok noncanonical", redemption._replace(pok=b"\xff" * len(pok))),
+    ]:
+        yield name, x, policy, changed, CONTEXTS
+    for i in range(0, len(pok), G.Ns):
+        flipped = pok[:i] + bytes([pok[i] ^ 1]) + pok[i + 1 :]
+        yield f"pok scalar {i // G.Ns}", x, policy, redemption._replace(
+            pok=flipped), CONTEXTS
+
+
+@pytest.mark.parametrize("size, index", [(1, 0), (2, 1), (5, 3)])
+def test_redemption_rejects_tampering(size, index):
+    x, policy, _, _, redemption = _redeem(size, index)
+    for name, key, changed, tampered, contexts in _tampered_redemptions(
+        x, policy, redemption
+    ):
+        try:
+            protocol.VerifyRedemption(key, changed, tampered, *contexts)
+        except VerifyError:
+            continue
+        pytest.fail(f"accepted a tampered redemption: {name}")
+
+
+def test_redemption_rejects_identity_and_zero_values():
+    x, policy, _, _, redemption = _redeem()
+    identity = protocol.G.Identity()
+    zero = protocol.Scalar(0)
+    for changed in [
+        redemption._replace(K=identity),
+        redemption._replace(T=identity),
+        redemption._replace(U=identity),
+        redemption._replace(c=zero),
+        redemption._replace(y=zero),
+        redemption._replace(nf=b"short"),
+    ]:
+        with pytest.raises(VerifyError):
+            protocol.VerifyRedemption(x, policy, changed, *CONTEXTS)
+
+
+def test_redemption_requires_a_certified_key():
+    # A valid Endorsement under a key outside the policy cannot be shown
+    # with another Anchor's row.
+    G = protocol.G
+    _, pkA, endorsement = _issue()
+    x, policy, rows = _policy(3, 1, G.ScalarMultGen(protocol.Scalar(5)))
+    forged = policy._replace(
+        anchor_set=[policy.anchor_set[0], pkA, policy.anchor_set[2]]
+    )
+    redemption = protocol.Redeem(forged, rows, 1, endorsement, *CONTEXTS)
+    for candidate in (policy, forged):
+        with pytest.raises(VerifyError):
+            protocol.VerifyRedemption(x, candidate, redemption, *CONTEXTS)
+
+
+def test_show_proof_requires_the_endorsement_response(monkeypatch):
+    # Redeem refuses an Endorsement that does not verify. A Client that
+    # skips the check and shows a wrong s is rejected by the Moderator.
+    x, policy, rows, endorsement, _ = _redeem()
+    wrong = endorsement._replace(s=endorsement.s + protocol.Scalar(1))
+    with pytest.raises(VerifyError):
+        protocol.Redeem(policy, rows, 1, wrong, *CONTEXTS)
+    monkeypatch.setattr(protocol, "Verify", lambda *args: True)
+    redemption = protocol.Redeem(policy, rows, 1, wrong, *CONTEXTS)
+    with pytest.raises(VerifyError):
+        protocol.VerifyRedemption(x, policy, redemption, *CONTEXTS)
+
+
+def test_redeem_rejects_bad_index_and_row_count():
+    _, pkA, endorsement = _issue()
+    _, policy, rows = _policy(2, 0, pkA)
+    with pytest.raises(ValueError, match="index"):
+        protocol.Redeem(policy, rows, len(rows), endorsement, *CONTEXTS)
+    with pytest.raises(ValueError, match="row"):
+        protocol.Redeem(policy, rows[:1], 0, endorsement, *CONTEXTS)
+    with pytest.raises(VerifyError):
+        protocol.Redeem(policy, rows, 1, endorsement, *CONTEXTS)
+
+
+def test_policy_digest_binds_every_field():
+    _, pkA, _ = _issue()
+    _, policy, _ = _policy(3, 1, pkA)
+    digests = {
+        protocol.PolicyDigest(changed)
+        for changed in [
+            policy,
+            policy._replace(moderator_id=b"other"),
+            policy._replace(epoch=8),
+            policy._replace(start=101),
+            policy._replace(end=201),
+            policy._replace(W=policy.W + protocol.B),
+            policy._replace(anchor_set=policy.anchor_set[::-1]),
+            policy._replace(anchor_set=policy.anchor_set[:2]),
+        ]
+    }
+    assert len(digests) == 8
+    assert all(len(digest) == 32 for digest in digests)
+
+
+def test_policy_rejects_bad_anchor_sets():
+    _, pkA, _ = _issue()
+    x, policy, _ = _policy(2, 0, pkA)
+    with pytest.raises(ValueError, match="Anchor Set"):
+        protocol.PolicyDigest(policy._replace(anchor_set=[]))
+    repeated = policy._replace(anchor_set=[pkA, pkA])
+    with pytest.raises(VerifyError):
+        protocol.PolicyParameters(repeated)
+    with pytest.raises(ValueError, match="policy key"):
+        protocol.CertifyAnchorSet(x + protocol.Scalar(1), policy)
+
+
+def test_policy_bases_are_independent_of_the_generator():
+    _, pkA, _ = _issue()
+    _, policy, _ = _policy(2, 0, pkA)
+    (policy_id, J, H_key) = protocol.PolicyParameters(policy)
+    assert policy_id == protocol.PolicyDigest(policy)
+    assert len({protocol.G.SerializeElement(P) for P in (protocol.B, J, H_key)}) == 3
+    other = protocol.PolicyParameters(policy._replace(epoch=8))
+    assert other[1] != J and other[2] != H_key
+
+
+def test_row_credentials_satisfy_the_certificate_equation():
+    _, pkA, _ = _issue()
+    x, policy, rows = _policy(4, 2, pkA)
+    (_, J, _) = protocol.PolicyParameters(policy)
+    for pk, (A, e, pok) in zip(policy.anchor_set, rows, strict=True):
+        assert (x + e) * A == J + pk
+        assert len(pok) == 2 * protocol.G.Ns
+    assert len({row.e for row in rows}) == len(rows)
+
+
+def _tampered_rows(policy, rows):
+    G = protocol.G
+    one = protocol.Scalar(1)
+    (A, e, pok) = rows[0]
+    yield "row dropped", policy, rows[1:]
+    yield "row added", policy, rows + [rows[0]]
+    yield "rows swapped", policy, [rows[1], rows[0]] + rows[2:]
+    yield "A", policy, [Row(A + G.Generator(), e, pok)] + rows[1:]
+    yield "A identity", policy, [Row(G.Identity(), e, pok)] + rows[1:]
+    yield "e", policy, [Row(A, e + one, pok)] + rows[1:]
+    yield "pok", policy, [Row(A, e, pok[::-1])] + rows[1:]
+    yield "pok truncated", policy, [Row(A, e, pok[:-1])] + rows[1:]
+    yield "other W", policy._replace(W=policy.W + G.Generator()), rows
+    yield "other epoch", policy._replace(epoch=policy.epoch + 1), rows
+
+
+def test_verify_policy_rejects_tampering():
+    _, pkA, _ = _issue()
+    _, policy, rows = _policy(3, 1, pkA)
+    protocol.VerifyPolicy(policy, rows)
+    for name, changed, tampered in _tampered_rows(policy, rows):
+        try:
+            protocol.VerifyPolicy(changed, tampered)
+        except VerifyError:
+            continue
+        pytest.fail(f"accepted a tampered policy: {name}")
+
+
+def test_verify_policy_rejects_rows_under_different_keys():
+    # A Moderator that certifies each Anchor under its own secret could
+    # tell the rows apart at redemption; the row proofs rule this out.
+    G = protocol.G
+    _, pkA, _ = _issue()
+    x, policy, rows = _policy(3, 1, pkA)
+    (_, J, _) = protocol.PolicyParameters(policy)
+    other = x + protocol.Scalar(1)
+    e = rows[1].e
+    A = G.ScalarInverse(other + e) * (J + pkA)
+    tag = protocol.Tag(b"Row", [protocol.PolicyDigest(policy), b"\x00\x01"])
+    relation = protocol.RowRelation(G, G.ScalarMultGen(other), J, pkA, A, e)
+    rng = protocol.ScalarRng(G.Order(), protocol.random)
+    marked = Row(A, e, protocol.ProveCompact(tag, relation, [other], rng))
+    with pytest.raises(VerifyError):
+        protocol.VerifyPolicy(policy, [rows[0], marked, rows[2]])
+
+
+def test_verify_policy_rejects_repeated_exponents_and_accepts_zero():
+    G = protocol.G
+    _, pkA, _ = _issue()
+    x, policy, rows = _policy(2, 0, pkA)
+    (policy_id, J, _) = protocol.PolicyParameters(policy)
+
+    def certify(i, e):
+        A = G.ScalarInverse(x + e) * (J + policy.anchor_set[i])
+        tag = protocol.Tag(b"Row", [policy_id, bytes([0, i])])
+        relation = protocol.RowRelation(
+            G, policy.W, J, policy.anchor_set[i], A, e
+        )
+        rng = protocol.ScalarRng(G.Order(), protocol.random)
+        return Row(A, e, protocol.ProveCompact(tag, relation, [x], rng))
+
+    with pytest.raises(VerifyError):
+        protocol.VerifyPolicy(policy, [rows[0], certify(1, rows[0].e)])
+    zero = [rows[0], certify(1, protocol.Scalar(0))]
+    protocol.VerifyPolicy(policy, zero)
+
+
+def test_redemption_is_bound_to_its_policy():
+    # The same Anchor Set under another policy key or epoch is another policy.
+    x, policy, _, endorsement, redemption = _redeem()
+    later = policy._replace(epoch=policy.epoch + 1)
+    rows = protocol.CertifyAnchorSet(x, later)
+    protocol.VerifyPolicy(later, rows)
+    with pytest.raises(VerifyError):
+        protocol.VerifyRedemption(x, later, redemption, *CONTEXTS)
+    fresh = protocol.Redeem(later, rows, 1, endorsement, *CONTEXTS)
+    assert protocol.VerifyRedemption(x, later, fresh, *CONTEXTS) == endorsement.nf
+    with pytest.raises(VerifyError):
+        protocol.VerifyRedemption(x, policy, fresh, *CONTEXTS)
+
+
+def test_receipt_is_not_issued_for_a_rejected_redemption():
+    # IssueReceipt must not return x * U for a U of the caller's choice.
+    x, policy, _, _, redemption = _redeem()
+    chosen = redemption._replace(U=protocol.G.HashToGroup(b"chosen"))
+    with pytest.raises(VerifyError):
+        protocol.IssueReceipt(x, policy, chosen, *CONTEXTS)
+    with pytest.raises(VerifyError):
+        protocol.IssueReceipt(
+            x, policy, redemption, CONTEXTS[0], CONTEXTS[1], b"other"
+        )
+
+
+def test_certification_rejects_repeated_exponents(monkeypatch):
+    _, pkA, _ = _issue()
+    x, policy, _ = _policy(2, 0, pkA)
+    derive = protocol.G.DeriveScalars
+    monkeypatch.setattr(
+        protocol.G, "DeriveScalars",
+        lambda rand, info, count: derive(rand, info, 1) * count,
+    )
+    with pytest.raises(DeriveError):
+        protocol.CertifyAnchorSet(x, policy)
+
+
+def test_receipt_allows_verification_without_the_policy_key():
+    x, policy, _, _, redemption = _redeem()
+    receipt = protocol.IssueReceipt(x, policy, redemption, *CONTEXTS)
+    assert receipt.V == x * redemption.U
+    assert protocol.VerifyReceipt(policy, redemption, receipt, *CONTEXTS)
+
+    G = protocol.G
+    assert not protocol.VerifyReceipt(
+        policy, redemption, receipt._replace(V=receipt.V + G.Generator()),
+        *CONTEXTS,
+    )
+    assert not protocol.VerifyReceipt(
+        policy, redemption, receipt._replace(pok=receipt.pok[::-1]), *CONTEXTS
+    )
+    assert not protocol.VerifyReceipt(
+        policy, redemption, receipt, CONTEXTS[0], CONTEXTS[1], b"other"
+    )
+    other = protocol.Redeem(
+        policy, _redeem()[2], 1, _redeem()[3], *CONTEXTS
+    )
+    assert not protocol.VerifyReceipt(policy, other, receipt, *CONTEXTS)
+
+
+def test_receipt_does_not_validate_a_show_under_a_false_key_image():
+    # A receipt for V' != x * U would need a discrete-logarithm equality
+    # proof for a false statement.
+    x, policy, _, _, redemption = _redeem()
+    G = protocol.G
+    wrong = x + protocol.Scalar(1)
+    V = wrong * redemption.U
+    tag = protocol.ReceiptTag(
+        protocol.PolicyDigest(policy), redemption, *CONTEXTS
+    )
+    rng = protocol.ScalarRng(G.Order(), protocol.random)
+    pok = protocol.ProveCompact(
+        tag, protocol.DleqRelation(G, policy.W, redemption.U, V), [wrong], rng
+    )
+    assert not protocol.VerifyReceipt(
+        policy, redemption, protocol.Receipt(V, pok), *CONTEXTS
     )
 
-    monkeypatch.setattr(protocol, "VerifyIssuer", lambda *args: True)
 
-    protocol.VerifyRedemption(
-        anchor_set,
-        redemption,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-    )
+def test_key_registration_proof():
+    skA, pkA, _ = _issue()
+    pok = protocol.ProveKey(skA, b"anchor.example challenge-1")
+    assert len(pok) == 2 * protocol.G.Ns
+    assert protocol.VerifyKey(pkA, b"anchor.example challenge-1", pok)
+    assert not protocol.VerifyKey(pkA, b"anchor.example challenge-2", pok)
+    assert not protocol.VerifyKey(pkA + protocol.B, b"anchor.example challenge-1", pok)
+    assert not protocol.VerifyKey(protocol.G.Identity(), b"x", pok)
+    assert not protocol.VerifyKey(pkA, b"anchor.example challenge-1", pok[:-1])
+
+
+def test_tags_are_unambiguous():
+    assert protocol.Tag(b"Show", [b"ab", b"c"]) != protocol.Tag(b"Show", [b"a", b"bc"])
+    assert protocol.Tag(b"Row", []).endswith(b"-Row-CMPT-with-" + protocol.SIGMA_SUITE)
+    assert protocol.Tag(b"Row", []).startswith(protocol.ctx_proto)
 
 
 def test_verify_rejects_identity_public_key_and_bad_nullifier_length():
@@ -229,261 +456,3 @@ def test_verify_rejects_identity_public_key_and_bad_nullifier_length():
 def test_message_rejects_bad_nullifier_length():
     with pytest.raises(ValueError):
         protocol.Message(b"short", b"moderator-1")
-
-
-def test_prove_issuer_rejects_bad_index_and_randomness_length():
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-    delta = protocol.Scalar(3)
-    X_hat = pkA + delta * protocol.B
-    args = (
-        anchor_set,
-        0,
-        delta,
-        X_hat,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-    )
-
-    with pytest.raises(ValueError, match="index"):
-        ProveIssuer(*args[:1], 2, *args[2:], bytes(protocol.Nseed))
-    with pytest.raises(ValueError, match="randomness"):
-        ProveIssuer(*args, bytes(protocol.Nseed - 1))
-
-
-def test_redeem_rejects_bad_index():
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-
-    with pytest.raises(ValueError, match="index"):
-        protocol.Redeem(
-            anchor_set,
-            len(anchor_set),
-            endorsement,
-            b"epoch-1",
-            b"moderator-1",
-            b"challenge-digest",
-        )
-
-def test_vector_commitment_comprehensive():
-    for i in range(2, 16):
-        q = 0
-        while 2**q < i:
-            q += 1
-        for j in range(0, i):
-            trapdoor = protocol.G.DeriveScalars(random(48), b"test", q)
-            opening = protocol.G.DeriveScalars(random(48), b"test", q)
-            keys = GenerateVecBind(j, trapdoor)
-            comm = CommitValAtPlace(keys, i, j, b"Bob", opening)
-            V = [random(32) for i in range(0, i)]
-            V[j] = b"Bob"
-            newopen = VecEquivocateFromZero(keys, trapdoor, opening, V, j)
-            comm2 = VecCommit(V, keys, newopen)
-            assert comm == comm2
-
-def test_verify_end_to_end():
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-    redemption = protocol.Redeem(
-        anchor_set,
-        0,
-        endorsement,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-    )
-
-    protocol.VerifyRedemption(
-        anchor_set,
-        redemption,
-        b"epoch-1",
-        b"moderator-1",
-        b"challenge-digest",
-    )
-
-
-@pytest.mark.parametrize("size", [2, 3, 8])
-def test_redemption_matches_previous_key_generation(monkeypatch, size):
-    _, pkA, endorsement = _issue()
-    calls = []
-
-    def fixed_random(length):
-        calls.append(length)
-        return bytes(i % 256 for i in range(length))
-
-    def previous_generate_step(bind_left, secret):
-        T = secret * protocol.B
-        return protocol.G.Pinv(T) if bind_left else T
-
-    monkeypatch.setattr(protocol, "random", fixed_random)
-    for index in range(size):
-        anchor_set = [
-            protocol.G.ScalarMultGen(protocol.Scalar(1000 + i))
-            for i in range(size)
-        ]
-        anchor_set[index] = pkA
-        args = (anchor_set, index, endorsement, b"epoch-1", b"moderator-1", b"digest")
-        calls.clear()
-        redemption = protocol.Redeem(*args)
-        with monkeypatch.context() as previous:
-            previous.setattr(protocol, "GenerateStep", previous_generate_step)
-            assert redemption == protocol.Redeem(*args)
-        assert calls == [2 * protocol.Nseed] * 2
-        assert protocol.VerifyRedemption(
-            anchor_set, redemption, b"epoch-1", b"moderator-1", b"digest"
-        ) == endorsement.nf
-
-
-
-def test_depth():
-    for n in range(1, 130):
-        assert protocol.Depth(n) == (n - 1).bit_length()
-
-
-def _tampered_redemptions(anchor_set, index, redemption):
-    G = protocol.G
-    one = protocol.Scalar(1)
-    shown = redemption.shown
-    keys = list(redemption.commitment_keys)
-    openings = list(redemption.openings)
-    others = [a for i, a in enumerate(anchor_set) if i != index]
-    ok = (b"epoch-1", b"moderator-1", b"digest")
-    if len(anchor_set) > 1:
-        yield "reordered anchor set", anchor_set[::-1], redemption, ok
-    yield "anchor removed", others + [G.Generator()], redemption, ok
-    yield "other ctx_iss", anchor_set, redemption, (b"epoch-2",) + ok[1:]
-    yield "other ctx_red", anchor_set, redemption, (ok[0], b"moderator-2", ok[2])
-    yield "other challenge_digest", anchor_set, redemption, ok[:2] + (b"x",)
-    for name, changed in [
-        ("X_hat", redemption._replace(X_hat=redemption.X_hat + G.Generator())),
-        ("c", redemption._replace(shown=shown._replace(c=shown.c + one))),
-        ("s_hat", redemption._replace(shown=shown._replace(s=shown.s + one))),
-        ("y", redemption._replace(shown=shown._replace(y=shown.y + one))),
-        ("t", redemption._replace(shown=shown._replace(t=shown.t + one))),
-        ("nf", redemption._replace(shown=shown._replace(nf=bytes(32)))),
-        ("proof_challenge", redemption._replace(
-            proof_challenge=redemption.proof_challenge + one)),
-        ("response", redemption._replace(response=redemption.response + one)),
-    ]:
-        yield name, anchor_set, changed, ok
-    for j in range(len(keys)):
-        swapped = keys[:j] + [keys[j] + G.Generator()] + keys[j + 1 :]
-        yield f"key {j}", anchor_set, redemption._replace(
-            commitment_keys=swapped), ok
-        shifted = openings[:j] + [openings[j] + one] + openings[j + 1 :]
-        yield f"opening {j}", anchor_set, redemption._replace(
-            openings=shifted), ok
-    if len(keys) > 1:
-        yield "keys reversed", anchor_set, redemption._replace(
-            commitment_keys=keys[::-1]), ok
-    if keys:
-        yield "key dropped", anchor_set, redemption._replace(
-            commitment_keys=keys[1:]), ok
-    yield "key added", anchor_set, redemption._replace(
-        commitment_keys=keys + [G.Generator()]), ok
-
-
-@pytest.mark.parametrize(
-    "size, index", [(1, 0), (2, 0), (3, 2), (5, 1), (5, 4), (8, 3)]
-)
-def test_redemption_rejects_tampering(size, index):
-    _, pkA, endorsement = _issue()
-    anchor_set = [
-        protocol.G.ScalarMultGen(protocol.Scalar(1000 + i)) for i in range(size)
-    ]
-    anchor_set[index] = pkA
-    redemption = protocol.Redeem(
-        anchor_set, index, endorsement, b"epoch-1", b"moderator-1", b"digest"
-    )
-    for name, anchors, tampered, (ctx_iss, ctx_red, digest) in (
-        _tampered_redemptions(anchor_set, index, redemption)
-    ):
-        try:
-            protocol.VerifyRedemption(anchors, tampered, ctx_iss, ctx_red, digest)
-        except VerifyError:
-            continue
-        pytest.fail(f"accepted a tampered redemption: {name}")
-
-
-def test_verify_rejects_identity_commitment():
-    # A Client that knows the discrete logarithm x of the key it presents
-    # reaches A = identity with s = c * y * x.
-    G = protocol.G
-    (x,) = G.DeriveScalars(bytes(48), b"x", 1)
-    c, y, t = protocol.Scalar(5), protocol.Scalar(7), protocol.Scalar(9)
-    shown = Endorsement(c, c * y * x, y, t, bytes(32))
-    assert not Verify(x * protocol.B, shown, b"epoch-1", b"moderator-1")
-
-    anchor_set = [G.ScalarMultGen(protocol.Scalar(i)) for i in (2, 3)]
-    redemption = protocol.Redemption(
-        x * protocol.B, shown, protocol.Scalar(1), protocol.Scalar(1),
-        [anchor_set[0]], [protocol.Scalar(1)],
-    )
-    with pytest.raises(VerifyError):
-        protocol.VerifyRedemption(
-            anchor_set, redemption, b"epoch-1", b"moderator-1", b"d"
-        )
-
-
-def test_verify_issuer_rejects_identity_branch_commitment():
-    # With X_hat = pkA, Y[0] is the identity, and a zero response makes the
-    # branch commitment of that branch the identity too.
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2))]
-    args = (anchor_set, pkA, endorsement, b"epoch-1", b"moderator-1", b"d")
-    assert Verify(pkA, endorsement, b"epoch-1", b"moderator-1")
-    assert not protocol.VerifyIssuer(
-        *args, protocol.Scalar(1), protocol.Scalar(0),
-        [pkA], [protocol.Scalar(1)],
-    )
-    redemption = protocol.Redemption(
-        pkA, endorsement, protocol.Scalar(1), protocol.Scalar(0),
-        [pkA], [protocol.Scalar(1)],
-    )
-    with pytest.raises(VerifyError):
-        protocol.VerifyRedemption(
-            anchor_set, redemption, b"epoch-1", b"moderator-1", b"d"
-        )
-
-
-def test_partly_repeated_randomness_gives_a_fresh_first_move():
-    # Two proofs of one statement whose randomness differs only in its last
-    # byte share no value of the first move, so neither delta nor a trapdoor
-    # can be solved for from the two responses.
-    _, pkA, endorsement = _issue()
-    anchor_set = [protocol.G.ScalarMultGen(protocol.Scalar(i)) for i in (2, 3)]
-    anchor_set.append(pkA)
-    delta = protocol.Scalar(77)
-    X_hat = pkA + delta * protocol.B
-    rand = bytes(range(protocol.Nseed))
-    changed = rand[:-1] + bytes([rand[-1] ^ 1])
-    args = (anchor_set, 2, delta, X_hat, endorsement, b"i", b"r", b"d")
-    (c1, z1, keys1, openings1) = ProveIssuer(*args, rand)
-    (c2, z2, keys2, openings2) = ProveIssuer(*args, changed)
-    assert c1 != c2
-    assert z1 - z2 != (c2 - c1) * delta
-    assert all(k1 != k2 for k1, k2 in zip(keys1, keys2, strict=True))
-    assert all(
-        o1 != o2 for o1, o2 in zip(openings1, openings2, strict=True)
-    )
-
-
-def test_a_repeated_key_at_another_position_gives_a_fresh_first_move():
-    # With one key at two positions, redeeming at either with the same
-    # randomness must not reuse r under a different challenge.
-    _, pkA, endorsement = _issue()
-    anchor_set = [pkA, protocol.G.ScalarMultGen(protocol.Scalar(2)), pkA]
-    delta = protocol.Scalar(77)
-    X_hat = pkA + delta * protocol.B
-    rand = bytes(range(protocol.Nseed))
-    (c0, z0, _, _), (c2, z2, _, _) = [
-        ProveIssuer(
-            anchor_set, index, delta, X_hat, endorsement, b"i", b"r", b"d",
-            rand,
-        )
-        for index in (0, 2)
-    ]
-    assert c0 != c2
-    assert z0 - z2 != (c2 - c0) * delta

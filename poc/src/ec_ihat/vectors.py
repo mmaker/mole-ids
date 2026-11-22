@@ -1,7 +1,7 @@
 """Generate the draft's test vectors: python -m ec_ihat.vectors.
 
 Every algorithm is a deterministic function of the bytes it draws from
-`random`. The generator serves those bytes from SHAKE128 of a fixed label,
+`random`. The generator serves bytes from the Sigma seeded test PRNG,
 records what each algorithm consumed as its `rand` entry, and renders the
 blocks of the draft's Test Vectors section. The test suite regenerates
 them and compares against the draft, so the vectors are reproducible from
@@ -10,12 +10,17 @@ this module alone.
 
 from hashlib import shake_128
 
+from sigma_protocols_poc.test_vectors import TestDRNG
+
 from . import common, protocol as ec_ihat, wire
+from .sigma import Group
 
 DERIVE_INFO = b"EC-IHAT test vectors"
 CTX_ISS = b"EC-IHAT test vectors issuance context"
 CTX_RED = b"EC-IHAT test vectors redemption context"
 CHALLENGE_DIGEST = b"EC-IHAT test vectors challenge digest"
+MODERATOR_ID = b"EC-IHAT test vectors moderator"
+EPOCH, START, END = 1, 1767225600, 1769904000
 # Anchor Set sizes and the position of the issuing Anchor in each.
 REDEMPTIONS = [(2, 1), (5, 3), (1, 0)]
 
@@ -40,6 +45,21 @@ class Source:
         return consumed
 
 
+class SigmaSource(Source):
+    """Serves `random` from a fixed stream and logs what was consumed."""
+
+    def __init__(self, label: bytes) -> None:
+        suite, name = "sigma-proofs_Shake128_P256", label.decode("ascii")
+        self.rng = TestDRNG(Group(ec_ihat.G), suite, name)
+        self.consumed = b""
+
+    def __call__(self, count: int | None = None) -> bytes:
+        assert count is not None
+        chunk = self.rng.ds.squeeze(count)
+        self.consumed += chunk
+        return chunk
+
+
 def entry(key: str, value: bytes | int) -> str:
     if isinstance(value, int):
         return f"{key} = {value}\n"
@@ -56,7 +76,7 @@ def block(entries: str) -> str:
 
 def render() -> str:
     saved_random = common.secrets.token_bytes
-    source = Source(b"EC-IHATv1-P256-SHA256 test vectors")
+    source = SigmaSource(b"EC-IHATv1-P256-SHA256 test vectors")
     setattr(common.secrets, "token_bytes", source)
     try:
         return _render(source)
@@ -64,7 +84,7 @@ def render() -> str:
         setattr(common.secrets, "token_bytes", saved_random)
 
 
-def _render(source: Source) -> str:
+def _render(source: SigmaSource) -> str:
     G = ec_ihat.G
     out = "## Ciphersuite {#ec-ihat-tv-suite}\n\n" + block(
         entry("suite.identifier", b"P256-SHA256")
@@ -85,7 +105,6 @@ def _render(source: Source) -> str:
         entry("key.rand", source.rand())
         + entry("key.skA", G.SerializeScalar(skA))
         + entry("key.pkA", G.SerializeElement(pkA))
-        + entry("key.P_pkA", G.SerializeElement(G.P(pkA)))
     )
 
     entries = entry("issue.ctx_iss", CTX_ISS)
@@ -141,24 +160,29 @@ def _render(source: Source) -> str:
             else:
                 anchor_set.append(G.GenerateKeyPair()[1])
                 source.rand()
-        entries = entry(key + ".index", index)
-        entries += entry(
-            key + ".anchor_set",
-            b"".join(G.SerializeElement(pk) for pk in anchor_set),
+        x, W = G.GenerateKeyPair()
+        policy = ec_ihat.Policy(
+            MODERATOR_ID, EPOCH, START, END, W, anchor_set
         )
+        rows = ec_ihat.CertifyAnchorSet(x, policy)
+        source.rand()  # The redemption's random input starts after setup.
+        entries = entry(key + ".policy_key.x", G.SerializeScalar(x))
+        entries += entry(key + ".policy", wire.EncodePolicy(policy))
+        entries += entry(
+            key + ".rows", b"".join(wire.EncodeRow(row) for row in rows)
+        )
+        entries += entry(key + ".index", index)
         entries += entry(key + ".challenge_digest", CHALLENGE_DIGEST)
         redemption = ec_ihat.Redeem(
-            anchor_set, index, endorsement, CTX_ISS, CTX_RED, CHALLENGE_DIGEST
+            policy, rows, index, endorsement,
+            CTX_ISS, CTX_RED, CHALLENGE_DIGEST,
         )
-        rand = source.rand()
-        (delta,) = G.DeriveScalars(common.Seed(rand, 0), b"delta", 1)
-        entries += entry(key + ".rand", rand)
-        entries += entry(key + ".delta", G.SerializeScalar(delta))
+        entries += entry(key + ".rand", source.rand())
         encoded = wire.EncodeRedemption(redemption)
         entries += entry(key + ".message", encoded)
-        redemption = wire.DecodeRedemption(encoded, n)
+        redemption = wire.DecodeRedemption(encoded)
         nf = ec_ihat.VerifyRedemption(
-            anchor_set, redemption, CTX_ISS, CTX_RED, CHALLENGE_DIGEST
+            x, policy, redemption, CTX_ISS, CTX_RED, CHALLENGE_DIGEST
         )
         entries += entry(key + ".nf", nf)
         title = f"Redemption Against {n} Anchor{'s' if n > 1 else ''}"

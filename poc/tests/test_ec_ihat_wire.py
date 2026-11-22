@@ -34,10 +34,13 @@ def _redemption(size):
     pkA, endorsement, _ = _issue_over_the_wire()
     anchor_set = [G.ScalarMultGen(protocol.Scalar(100 + i)) for i in range(size)]
     anchor_set[-1] = pkA
+    x, W = G.DeriveKeyPair(bytes(range(1, 49)), b"policy")
+    policy = protocol.Policy(b"moderator", 7, 100, 200, W, anchor_set)
+    rows = protocol.CertifyAnchorSet(x, policy)
     redemption = protocol.Redeem(
-        anchor_set, size - 1, endorsement, b"epoch-1", b"moderator-1", b"d"
+        policy, rows, size - 1, endorsement, b"epoch-1", b"moderator-1", b"d"
     )
-    return anchor_set, redemption, wire.EncodeRedemption(redemption)
+    return x, policy, rows, redemption
 
 
 def test_message_sizes():
@@ -50,41 +53,76 @@ def test_message_sizes():
     ]
 
 
-@pytest.mark.parametrize("size", [1, 2, 3, 5, 8, 9])
+@pytest.mark.parametrize("size", [1, 2, 5])
 def test_redemption_round_trip(size):
-    anchor_set, redemption, encoded = _redemption(size)
-    q = protocol.Depth(size)
-    headers = len(wire.EncodeLength(q * G.Ne)) + len(wire.EncodeLength(q * G.Ns))
-    assert len(encoded) == (
-        G.Ne + 4 * G.Ns + protocol.Nn + 2 * G.Ns + headers + q * (G.Ne + G.Ns)
-    )
-    decoded = wire.DecodeRedemption(encoded, size)
+    x, policy, rows, redemption = _redemption(size)
+
+    encoded = wire.EncodePolicy(policy)
+    assert len(encoded) == 1 + 9 + 3 * 8 + G.Ne + len(
+        wire.EncodeLength(size * G.Ne)
+    ) + size * G.Ne
+    decoded_policy = wire.DecodePolicy(encoded)
+    assert decoded_policy == policy
+
+    decoded_rows = []
+    for row in rows:
+        encoded = wire.EncodeRow(row)
+        assert len(encoded) == G.Ne + 3 * G.Ns == 129
+        decoded_rows.append(wire.DecodeRow(encoded))
+    assert decoded_rows == rows
+    protocol.VerifyPolicy(decoded_policy, decoded_rows)
+
+    encoded = wire.EncodeRedemption(redemption)
+    assert len(encoded) == 3 * G.Ne + 8 * G.Ns + protocol.Nn == 387
+    decoded = wire.DecodeRedemption(encoded)
     assert decoded == redemption
     assert protocol.VerifyRedemption(
-        anchor_set, decoded, b"epoch-1", b"moderator-1", b"d"
-    ) == redemption.shown.nf
+        x, decoded_policy, decoded, b"epoch-1", b"moderator-1", b"d"
+    ) == redemption.nf
+
+    receipt = protocol.IssueReceipt(
+        x, policy, redemption, b"epoch-1", b"moderator-1", b"d"
+    )
+    encoded = wire.EncodeReceipt(receipt)
+    assert len(encoded) == G.Ne + 2 * G.Ns
+    assert wire.DecodeReceipt(encoded) == receipt
 
 
-def test_redemption_rejects_another_anchor_set_size():
-    _, _, encoded = _redemption(3)
-    for n in (2, 5):
+def test_policy_decoding_rejects_bad_anchor_sets():
+    _, policy, _, _ = _redemption(2)
+    encoded = wire.EncodePolicy(policy)
+    header = len(wire.EncodeLength(2 * G.Ne))
+    prefix = encoded[: -(header + 2 * G.Ne)]
+    for keys in (b"", encoded[-2 * G.Ne : -1]):
         with pytest.raises(DeserializeError, match="Anchor Set"):
-            wire.DecodeRedemption(encoded, n)
-    # Depth(3) == Depth(4), so a set of four keys decodes and the proof fails.
-    wire.DecodeRedemption(encoded, 4)
+            wire.DecodePolicy(prefix + wire.EncodeLength(len(keys)) + keys)
+    with pytest.raises(DeserializeError):
+        wire.DecodePolicy(prefix + wire.EncodeLength(G.Ne) + bytes(G.Ne))
 
 
 def test_truncated_and_padded_messages_are_rejected():
     _, _, messages = _issue_over_the_wire()
-    _, _, redemption = _redemption(3)
+    x, policy, rows, redemption = _redemption(3)
+    receipt = protocol.IssueReceipt(
+        x, policy, redemption, b"epoch-1", b"moderator-1", b"d"
+    )
     decoders = [
         wire.DecodeCommitMessage,
         wire.DecodeChallengeMessage,
         wire.DecodeResponseMessage,
         wire.DecodeEndorsement,
-        lambda data: wire.DecodeRedemption(data, 3),
+        wire.DecodePolicy,
+        wire.DecodeRow,
+        wire.DecodeRedemption,
+        wire.DecodeReceipt,
     ]
-    for decode, message in zip(decoders, messages + [redemption], strict=True):
+    messages += [
+        wire.EncodePolicy(policy),
+        wire.EncodeRow(rows[0]),
+        wire.EncodeRedemption(redemption),
+        wire.EncodeReceipt(receipt),
+    ]
+    for decode, message in zip(decoders, messages, strict=True):
         decode(message)
         for end in range(len(message)):
             with pytest.raises(DeserializeError):

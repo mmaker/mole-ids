@@ -37,7 +37,7 @@ jobs:
           cache-dependency-path: poc/pyproject.toml
 
       - name: Install dependencies
-        run: python -m pip install -e '.[test]'
+        run: python -m pip install ./vendor/sigma-protocols-ihat/poc -e '.[test]'
 
       - name: Run tests
         run: pytest
